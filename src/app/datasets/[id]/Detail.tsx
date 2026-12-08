@@ -13,6 +13,7 @@ import {
   ErrorNote,
   Field,
   PageHeader,
+  Pager,
   Textarea,
   api,
   fmt,
@@ -26,12 +27,17 @@ type Sample = { _id: string; name: string; reference: string; durationSec: numbe
 type Data = {
   dataset: { _id: string; name: string; description: string; language: string; sampleCount: number; totalDurationSec: number };
   samples: Sample[];
+  total: number;
+  missing: number;
+  withFindings: number;
 };
+const LIMIT = 10;
 
 export default function DatasetDetail() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
-  const { data, error, reload } = useApi<Data>(`/api/datasets/${id}`);
+  const [page, setPage] = useState(0);
+  const { data, error, reload } = useApi<Data>(`/api/datasets/${id}?page=${page}&limit=${LIMIT}`);
   const [showBulk, setShowBulk] = useState(false);
   const [single, setSingle] = useState<{ file: File | null; reference: string }>({ file: null, reference: "" });
   const [singleErr, setSingleErr] = useState<string | null>(null);
@@ -46,7 +52,9 @@ export default function DatasetDetail() {
     try {
       const files = await Promise.all([...list].map(async (f) => ({ name: f.name, text: await f.text() })));
       const map = buildFindingsMap(files);
-      const targets = data.samples.filter((s) => map.has(baseKey(s.name)));
+      // Match against every sample, not just the page on screen.
+      const all = await api<{ samples: Pick<Sample, "_id" | "name">[] }>(`/api/datasets/${id}?names=1`);
+      const targets = all.samples.filter((s) => map.has(baseKey(s.name)));
       const failures: string[] = [];
       for (const s of targets) {
         await api(`/api/samples/${s._id}`, jsonInit("PATCH", { findings: map.get(baseKey(s.name)) })).catch((e: Error) =>
@@ -113,8 +121,10 @@ export default function DatasetDetail() {
   }
 
   const d = data?.dataset;
-  const missing = data?.samples.filter((s) => !s.reference.trim()).length ?? 0;
-  const withFindings = data?.samples.filter((s) => s.findings?.length).length ?? 0;
+  // Deleting the last sample of the last page: step back a page.
+  if (data && !data.samples.length && page > 0) setPage(Math.max(0, Math.ceil(data.total / LIMIT) - 1));
+  const missing = data?.missing ?? 0;
+  const withFindings = data?.withFindings ?? 0;
 
   return (
     <>
@@ -164,7 +174,7 @@ export default function DatasetDetail() {
           {findingsMsg && <p className={`mt-2 text-sm ${findingsMsg.ok ? "text-emerald-600" : "text-amber-600"}`}>{findingsMsg.text}</p>}
         </Card>
 
-        <Card title="Samples">
+        <Card title={`Samples${data ? ` (${data.total})` : ""}`}>
           {!data?.samples.length ? (
             <p className="text-sm text-zinc-500">No samples yet.</p>
           ) : (
@@ -214,6 +224,7 @@ export default function DatasetDetail() {
               </tbody>
             </table>
           )}
+          {data && <Pager page={page} total={data.total} limit={LIMIT} onPage={setPage} />}
         </Card>
       </div>
     </>

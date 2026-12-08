@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+.venv
+uploads
+.next
+node_modules
+scripts/local_asr
+__pycache__
+*.tsbuildinfo

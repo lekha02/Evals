@@ -1,39 +1,55 @@
-import type { Types } from "mongoose";
+import { Types } from "mongoose";
 import { assertId, handler, HttpError, notFound } from "@/lib/api";
+import { isJudging, judgeConfigError, judgeRun } from "@/lib/judge";
 import { computeSummary, isRunActive, rescoreRun, startRun } from "@/lib/runner";
 import { AsrModel, Result, Run, Sample } from "@/lib/schemas";
 
 type Ctx = RouteContext<"/api/runs/[id]">;
 
-export const GET = handler(async (req: Request, ctx: Ctx) => {
+/**
+ * The run, its models and live summary, plus counts for the page header. No transcripts: a page of samples
+ * comes from ./samples and one sample's transcripts, clinical terms and form fill from ./samples/[sampleId].
+ */
+export const GET = handler(async (_req: Request, ctx: Ctx) => {
   const id = assertId((await ctx.params).id);
   const run = await Run.findById(id).populate("datasetId", "name").lean();
   if (!run) notFound();
   const active = isRunActive(id) && !["completed", "failed", "cancelled"].includes(run.status);
-  const withResults = new URL(req.url).searchParams.get("results") !== "0";
-  const [models, samples, results] = await Promise.all([
+  const datasetId = (run.datasetId as unknown as { _id: Types.ObjectId })._id;
+  const runId = new Types.ObjectId(id);
+  const [models, sampleCounts, resultCounts, firstError] = await Promise.all([
     AsrModel.find({ _id: { $in: run.modelIds } }, { name: 1, provider: 1, modelId: 1 }).lean(),
-    withResults
-      ? Sample.find({ datasetId: (run.datasetId as unknown as { _id: Types.ObjectId })._id }, { name: 1, reference: 1, durationSec: 1 })
-          .sort({ name: 1 })
-          .lean()
-      : [],
-    withResults
-      ? Result.find(
-          { runId: id },
-          { raw: 0, createdAt: 0, updatedAt: 0, reference: 0 }
-        ).lean()
-      : [],
+    Sample.aggregate<{ total: number; missingRefs: number }>([
+      { $match: { datasetId } },
+      { $group: { _id: null, total: { $sum: 1 }, missingRefs: { $sum: { $cond: [{ $eq: [{ $trim: { input: { $ifNull: ["$reference", ""] } } }, ""] }, 1, 0] } } } },
+    ]),
+    Result.aggregate<{ judgeable: number; unjudged: number }>([
+      { $match: { runId, error: "", normReference: { $nin: ["", null] } } },
+      { $group: { _id: null, judgeable: { $sum: 1 }, unjudged: { $sum: { $cond: [{ $eq: [{ $type: "$judge.score" }, "missing"] }, 1, 0] } } } },
+    ]),
+    Result.findOne({ runId, error: { $nin: ["", null] } }, { error: 1 }).lean(),
   ]);
   // While running, show live metrics computed from results so far.
   const summary = active || !run.summary?.length ? await computeSummary(id) : run.summary;
-  return Response.json({ run: { ...run, summary }, active, models, samples, results });
+  const judging = isJudging(id);
+  const liveSummary = judging ? await computeSummary(id) : summary;
+  return Response.json({
+    run: { ...run, summary: liveSummary },
+    active,
+    judging,
+    models,
+    sampleCount: sampleCounts[0]?.total ?? 0,
+    missingRefs: sampleCounts[0]?.missingRefs ?? 0,
+    judgeable: resultCounts[0]?.judgeable ?? 0,
+    unjudged: resultCounts[0]?.unjudged ?? 0,
+    firstError: firstError?.error ?? "",
+  });
 });
 
-/** body: { action: "cancel" | "resume" | "rescore" } */
+/** body: { action: "cancel" | "resume" | "rescore" | "judge", force?: boolean } — judge: LLM-as-a-judge in the background (force re-judges everything). */
 export const POST = handler(async (req: Request, ctx: Ctx) => {
   const id = assertId((await ctx.params).id);
-  const { action } = await req.json();
+  const { action, force } = await req.json();
   const run = await Run.findById(id);
   if (!run) notFound();
   if (action === "cancel") {
@@ -46,6 +62,15 @@ export const POST = handler(async (req: Request, ctx: Ctx) => {
   } else if (action === "rescore") {
     if (isRunActive(id)) throw new HttpError(409, "Run is still in progress");
     await rescoreRun(id);
+  } else if (action === "judge") {
+    if (isRunActive(id)) throw new HttpError(409, "Run is still in progress");
+    if (isJudging(id)) throw new HttpError(409, "LLM judge is already running for this run");
+    const cfgErr = judgeConfigError();
+    if (cfgErr) throw new HttpError(400, cfgErr);
+    judgeRun(id, { force: !!force })
+      .catch((e) => Run.updateOne({ _id: id }, { judgeStatus: "failed", judgeError: String(e?.message || e) }))
+      .then(async () => Run.updateOne({ _id: id }, { summary: await computeSummary(id) }))
+      .catch((e) => console.error(`[judge ${id}]`, e));
   } else {
     throw new HttpError(400, "unknown action");
   }

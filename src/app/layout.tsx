@@ -13,6 +13,8 @@ const NAV = [
   { href: "/datasets", label: "Datasets" },
   { href: "/runs", label: "Runs" },
   { href: "/clinical-terms", label: "Clinical Terms" },
+  { href: "/forms", label: "Forms" },
+  { href: "/scenarios", label: "Scenarios" },
 ];
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {

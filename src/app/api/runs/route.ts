@@ -21,6 +21,8 @@ export const POST = handler(async (req: Request) => {
     modelIds: models.map((m) => m._id),
     concurrency: Math.min(16, Math.max(1, Number(body.concurrency) || 2)),
     scorer: "python",
+    judge: !!body.judge,
+    formFill: !!body.formFill,
     total: models.length * dataset.sampleCount,
   });
   startRun(String(run._id));

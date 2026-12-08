@@ -25,6 +25,8 @@ function NewRunForm() {
   const [modelIds, setModelIds] = useState<string[]>([]);
   const [name, setName] = useState("");
   const [concurrency, setConcurrency] = useState(2);
+  const [judge, setJudge] = useState(false);
+  const [formFill, setFormFill] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -37,7 +39,7 @@ function NewRunForm() {
     try {
       const run = await api<{ _id: string }>(
         "/api/runs",
-        jsonInit("POST", { datasetId, modelIds, name, concurrency })
+        jsonInit("POST", { datasetId, modelIds, name, concurrency, judge, formFill })
       );
       router.push(`/runs/${run._id}`);
     } catch (e) {
@@ -87,6 +89,24 @@ function NewRunForm() {
               <Input type="number" min={1} max={16} value={concurrency} onChange={(e) => setConcurrency(Number(e.target.value))} />
             </Field>
           </div>
+          <label className="mt-4 flex cursor-pointer items-start gap-2 text-sm">
+            <input type="checkbox" className="mt-1" checked={judge} onChange={(e) => setJudge(e.target.checked)} />
+            <span>
+              <span className="font-medium">LLM judge</span>
+              <span className="block text-xs text-zinc-500">
+                After WER scoring, an OpenAI model (JUDGE_MODEL, uses OPENAI_API_KEY) reviews every word error, labels it not-an-error / minor / major / critical and gives a meaning score. One API call per transcript that has errors.
+              </span>
+            </span>
+          </label>
+          <label className="mt-3 flex cursor-pointer items-start gap-2 text-sm">
+            <input type="checkbox" className="mt-1" checked={formFill} onChange={(e) => setFormFill(e.target.checked)} />
+            <span>
+              <span className="font-medium">Form fill</span>
+              <span className="block text-xs text-zinc-500">
+                For samples made on the Scenarios page, after transcription: an OpenAI model (FORMFILL_MODEL) fills the scenario&apos;s form once from each model&apos;s transcript. Every field is scored against the expected values (for audio-only scenarios without them, against a fill of the reference transcript): filled, unfilled, info outside the form. Up to 2 API calls per fill.
+              </span>
+            </span>
+          </label>
           {ds && modelIds.length > 0 && (
             <p className="mt-4 text-sm text-zinc-600 dark:text-zinc-400">
               {modelIds.length} model(s) × {ds.sampleCount} samples = <b>{modelIds.length * ds.sampleCount}</b> transcriptions ({fmt.dur(ds.totalDurationSec * modelIds.length)} of audio).

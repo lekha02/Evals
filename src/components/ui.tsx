@@ -27,6 +27,11 @@ export function useApi<T>(url: string | null, pollMs?: number) {
   useEffect(() => {
     if (!url) return;
     let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Poll by waiting pollMs after each response, so slow requests never overlap and pile up.
+    const next = () => {
+      if (alive && pollMs) timer = setTimeout(load, pollMs);
+    };
     const load = () =>
       api<T>(url).then(
         (d) => {
@@ -40,12 +45,11 @@ export function useApi<T>(url: string | null, pollMs?: number) {
           setError(e.message);
           setLoading(false);
         }
-      );
+      ).finally(next);
     load();
-    const t = pollMs ? setInterval(load, pollMs) : undefined;
     return () => {
       alive = false;
-      clearInterval(t);
+      clearTimeout(timer);
     };
   }, [url, pollMs, tick]);
   return { data, error, loading, reload, setData };
@@ -160,3 +164,19 @@ export const fmt = {
 
 export const thCls = "px-3 py-2 text-left text-xs font-medium text-zinc-500 whitespace-nowrap";
 export const tdCls = "px-3 py-2 align-top";
+
+/** Previous / next pager. `page` is 0-based. Renders nothing when everything fits on one page. */
+export function Pager({ page, total, limit, onPage }: { page: number; total: number; limit: number; onPage: (p: number) => void }) {
+  const pages = Math.ceil(total / limit);
+  if (pages <= 1) return null;
+  return (
+    <div className="mt-4 flex items-center justify-center gap-3 text-sm">
+      <Button variant="secondary" disabled={page <= 0} onClick={() => onPage(page - 1)}>Previous</Button>
+      <span className="tabular-nums text-zinc-500">
+        {page * limit + 1}–{Math.min(total, (page + 1) * limit)} of {total} · page {page + 1} / {pages}
+      </span>
+      <Button variant="secondary" disabled={page >= pages - 1} onClick={() => onPage(page + 1)}>Next</Button>
+    </div>
+  );
+}
+

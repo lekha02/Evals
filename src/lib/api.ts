@@ -32,3 +32,14 @@ export function assertId(id: string) {
 export function notFound(what = "Not found"): never {
   throw new HttpError(404, what);
 }
+
+/** ?page=&limit= from a request URL: 0-based page, limit clamped to 1–100 (default 10). `paged` = a page was asked for. */
+export function pageParams(url: string) {
+  const q = new URL(url).searchParams;
+  const limit = Math.min(100, Math.max(1, Number(q.get("limit")) || 10));
+  const page = Math.max(0, Math.floor(Number(q.get("page")) || 0));
+  return { page, limit, skip: page * limit, paged: q.has("page") };
+}
+
+/** Escape user text for use inside a RegExp. */
+export const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

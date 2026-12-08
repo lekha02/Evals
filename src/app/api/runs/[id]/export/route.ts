@@ -1,5 +1,6 @@
 import { assertId, handler, notFound } from "@/lib/api";
 import { AsrModel, Result, Run, Sample } from "@/lib/schemas";
+import type { JudgeResult } from "@/lib/judge";
 import type { MissedTerm } from "@/lib/wer";
 
 function csvCell(v: unknown) {
@@ -22,7 +23,9 @@ export const GET = handler(async (req: Request, ctx: RouteContext<"/api/runs/[id
   const sMap = new Map(samples.map((s) => [String(s._id), s]));
   const labels = [...new Set(results.flatMap((r) => (r.termByLabel ?? []).map((x) => x.label ?? "")))].filter(Boolean).sort();
   const timingKeys = [...new Set(results.flatMap((r) => Object.keys((r.timings as object | undefined) ?? {})))];
-  const rows = results.map((r) => ({
+  const rows = results.map((r) => {
+    const j = r.judge as JudgeResult | undefined;
+    return {
     model: mName.get(String(r.modelId)) ?? String(r.modelId),
     sample: sMap.get(String(r.sampleId))?.name ?? String(r.sampleId),
     duration_sec: r.durationSec,
@@ -50,6 +53,21 @@ export const GET = handler(async (req: Request, ctx: RouteContext<"/api/runs/[id
         ];
       })
     ),
+    judge_score: j?.score ?? null,
+    jwer: j && r.refWords ? j.judgedEdits / r.refWords : null,
+    meaning_preserved: j ? j.meaningPreserved : null,
+    judge_critical: j?.critical ?? null,
+    judge_major: j?.major ?? null,
+    judge_minor: j?.minor ?? null,
+    judge_not_an_error: j?.notAnError ?? null,
+    judge_errors: (j?.errors ?? [])
+      .filter((e) => e.severity !== "not_an_error")
+      .map((e) => `[${e.severity}/${e.category}] "${e.ref || "∅"}" -> "${e.hyp || "∅"}": ${e.explanation}`)
+      .concat((j?.missedByWer ?? []).map((m) => `[${m.severity}/${m.category}] (missed by WER) ${m.text}: ${m.explanation}`))
+      .join("; "),
+    judge_summary: j?.summary ?? "",
+    judge_model: j?.model ?? "",
+    judge_error: r.judgeError ?? "",
     substitutions: r.substitutions,
     deletions: r.deletions,
     insertions: r.insertions,
@@ -59,7 +77,8 @@ export const GET = handler(async (req: Request, ctx: RouteContext<"/api/runs/[id
     norm_reference: r.normReference,
     norm_hypothesis: r.normHypothesis,
     error: r.error,
-  }));
+    };
+  });
   const safe = run.name.replace(/[^\w\-]+/g, "_").slice(0, 60);
   if (format === "jsonl") {
     return new Response(rows.map((r) => JSON.stringify(r)).join("\n") + "\n", {

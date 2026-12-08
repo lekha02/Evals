@@ -3,6 +3,9 @@ import { connectDB } from "./db";
 import { transcribe } from "./providers";
 import { AsrModel, Result, Run, Sample, type AsrModelDoc, type SampleDoc } from "./schemas";
 import type { Finding } from "./findings";
+import { formFillConfigError, formFillRun } from "./formfill";
+import { judgeConfigError, judgeRun } from "./judge";
+import { pool } from "./pool";
 import { scoreWithPython } from "./scorer";
 import { getObject } from "./storage";
 
@@ -28,14 +31,6 @@ export function startRun(runId: string) {
     })
     .finally(() => active.delete(runId));
   return true;
-}
-
-async function pool<T>(items: T[], size: number, worker: (t: T) => Promise<void>, stop: () => boolean) {
-  let i = 0;
-  const lanes = Array.from({ length: Math.max(1, Math.min(size, items.length)) }, async () => {
-    while (i < items.length && !stop()) await worker(items[i++]);
-  });
-  await Promise.all(lanes);
 }
 
 async function executeRun(runId: string) {
@@ -133,6 +128,18 @@ async function executeRun(runId: string) {
   } catch (e) {
     scorerWarning = scorerError(e);
   }
+  // Optional LLM-as-a-judge pass over the scored transcripts (needs the normalized text from scoring).
+  if (run.judge && !scorerWarning && !cancelled) {
+    const cfgErr = judgeConfigError();
+    if (cfgErr) await Run.updateOne({ _id: runId }, { judgeStatus: "failed", judgeError: cfgErr });
+    else await judgeRun(runId).catch((e) => Run.updateOne({ _id: runId }, { judgeStatus: "failed", judgeError: String(e?.message || e) }));
+  }
+  // Optional form fill (transcript → structured form) for samples generated from scenarios.
+  if (run.formFill && !cancelled) {
+    const cfgErr = formFillConfigError();
+    if (cfgErr) await Run.updateOne({ _id: runId }, { formFillStatus: "failed", formFillError: cfgErr });
+    else await formFillRun(runId).catch((e) => Run.updateOne({ _id: runId }, { formFillStatus: "failed", formFillError: String(e?.message || e) }));
+  }
   const summary = await computeSummary(runId);
   const final = await Run.findById(runId, { done: 1, failed: 1, total: 1 }).lean();
   const allFailed = !!final && final.failed > 0 && final.failed === final.done;
@@ -220,6 +227,17 @@ export async function computeSummary(runId: string) {
         latencyMs: { $sum: { $cond: [{ $eq: ["$error", ""] }, "$latencyMs", 0] } },
         audioSec: { $sum: { $cond: [{ $eq: ["$error", ""] }, "$durationSec", 0] } },
         ok: { $sum: { $cond: [{ $eq: ["$error", ""] }, 1, 0] } },
+        // LLM judge: only results that have a judgement.
+        judged: { $sum: { $cond: [{ $and: [{ $eq: ["$error", ""] }, { $ne: [{ $type: "$judge.score" }, "missing"] }] }, 1, 0] } },
+        judgeScoreSum: { $sum: { $cond: [{ $eq: ["$error", ""] }, { $ifNull: ["$judge.score", 0] }, 0] } },
+        judgedEdits: { $sum: { $cond: [{ $eq: ["$error", ""] }, { $ifNull: ["$judge.judgedEdits", 0] }, 0] } },
+        judgedRefWords: {
+          $sum: { $cond: [{ $and: [{ $eq: ["$error", ""] }, { $ne: [{ $type: "$judge.score" }, "missing"] }] }, "$refWords", 0] },
+        },
+        meaningPreserved: { $sum: { $cond: [{ $and: [{ $eq: ["$error", ""] }, { $eq: ["$judge.meaningPreserved", true] }] }, 1, 0] } },
+        judgeMinor: { $sum: { $cond: [{ $eq: ["$error", ""] }, { $ifNull: ["$judge.minor", 0] }, 0] } },
+        judgeMajor: { $sum: { $cond: [{ $eq: ["$error", ""] }, { $ifNull: ["$judge.major", 0] }, 0] } },
+        judgeCritical: { $sum: { $cond: [{ $eq: ["$error", ""] }, { $ifNull: ["$judge.critical", 0] }, 0] } },
       },
     },
   ]);
@@ -255,6 +273,13 @@ export async function computeSummary(runId: string) {
       avgLatencyMs: r?.ok ? r.latencyMs / r.ok : null,
       totalAudioSec: r?.audioSec ?? 0,
       scoredSamples: r?.scored ?? 0, // samples with a reference (used for WER/CER)
+      judgedSamples: r?.judged ?? 0,
+      judgeScore: r?.judged ? r.judgeScoreSum / r.judged : null,
+      jwer: r?.judgedRefWords ? r.judgedEdits / r.judgedRefWords : null,
+      meaningPreserved: r?.judged ? r.meaningPreserved / r.judged : null,
+      judgeMinor: r?.judgeMinor ?? 0,
+      judgeMajor: r?.judgeMajor ?? 0,
+      judgeCritical: r?.judgeCritical ?? 0,
     };
   });
 }
