@@ -170,7 +170,7 @@ function FormFillCard({ form, rows, langName }: { form: string; rows: FillRow[];
               <th className={thCls}>ASR model</th>
               <th className={`${thCls} text-right`} title="Transcripts whose form was filled and graded">Transcripts</th>
               <th className={`${thCls} text-right`} title="Mean field score over all fields (1 correct or correctly empty, 0.5 partial)">Accuracy ↑</th>
-              <th className={`${thCls} text-right`} title="Score of expected fields ÷ fields that should be filled">Recall ↑</th>
+              <th className={`${thCls} text-right`} title="Form fields graded across all transcripts (fields per form × transcripts). ✓ + ½ + ✗ + missed + hallucinated + correctly left empty add up to this.">Total fields</th>
               <th className={`${thCls} text-right`} title="correct / partial / incorrect">✓ / ½ / ✗</th>
               <th className={`${thCls} text-right`} title="Expected a value but the field stayed empty">Missed</th>
               <th className={`${thCls} text-right`} title="Filled a field the conversation never mentions">Hallucinated</th>
@@ -183,7 +183,12 @@ function FormFillCard({ form, rows, langName }: { form: string; rows: FillRow[];
                 <td className={cx(tdCls, "font-medium")}>{r.name}</td>
                 <td className={`${tdCls} text-right`}>{n(r.transcripts)}</td>
                 <td className={cx(tdCls, "text-right font-semibold", i === 0 && "text-emerald-600 dark:text-emerald-400")}>{fmt.pct(r.accuracy)}</td>
-                <td className={`${tdCls} text-right`}>{fmt.pct(r.recall)}</td>
+                <td
+                  className={`${tdCls} text-right`}
+                  title={`${n(r.transcripts)} transcripts × ${r.transcripts ? n(Math.round(r.fields / r.transcripts)) : 0} fields\n= ${n(r.correct)} ✓ + ${n(r.partial)} ½ + ${n(r.incorrect)} ✗ + ${n(r.missed)} missed + ${n(r.hallucinated)} hallucinated + ${n(r.correctEmpty)} correctly empty`}
+                >
+                  {n(r.fields)}
+                </td>
                 <td className={`${tdCls} text-right`}>
                   {n(r.correct)} / {n(r.partial)} / <span className={cx(r.incorrect > 0 && "text-red-600")}>{n(r.incorrect)}</span>
                 </td>

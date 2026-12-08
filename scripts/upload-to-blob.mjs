@@ -1,60 +1,77 @@
 /**
- * Copy every file in ./uploads to the blob container in BLOB_URI_FOR_URL_UPLOAD, keeping the same paths
- * (samples store that path as their audioKey, so they keep working). Files already in the container
- * with the same size are skipped, so it is safe to re-run.
+ * Move sample audio from ./uploads to the blob service in BLOB_URI_FOR_URL_UPLOAD
+ * (care-console blob service: POST <origin>/blob/upload, GET <origin>/blob/<id>).
  *
- *   node --env-file=.env scripts/upload-to-blob.mjs            # upload
- *   node --env-file=.env scripts/upload-to-blob.mjs --dry-run  # only list what would be uploaded
+ * For every sample whose audioKey is still a ./uploads path, the file is uploaded and the sample's audioKey is
+ * set to "blob:<id>". Samples already moved are skipped, so it is safe to re-run after a failure.
+ * Local files are not deleted.
+ *
+ *   node --env-file=.env scripts/upload-to-blob.mjs              # upload all
+ *   node --env-file=.env scripts/upload-to-blob.mjs --limit 1    # try one first
+ *   node --env-file=.env scripts/upload-to-blob.mjs --dry-run    # only count what would be uploaded
  */
-import { ContainerClient } from "@azure/storage-blob";
+import mongoose from "mongoose";
 import { promises as fs } from "fs";
 import path from "path";
 
 const uri = process.env.BLOB_URI_FOR_URL_UPLOAD?.trim();
 if (!uri) {
-  console.error("Set BLOB_URI_FOR_URL_UPLOAD in .env first.");
+  console.error("Set BLOB_URI_FOR_URL_UPLOAD in .env first (e.g. https://blob.play.healthaxis.dev/url/).");
   process.exit(1);
 }
-const dry = process.argv.includes("--dry-run");
+const u = new URL(uri);
+const base = u.origin + u.pathname.replace(/\/+$/, "").replace(/\/url$/, "");
+
+const args = process.argv.slice(2);
+const dry = args.includes("--dry-run");
+const limitIdx = args.indexOf("--limit");
+const limit = limitIdx >= 0 ? Number(args[limitIdx + 1]) : Infinity;
 const root = path.join(process.cwd(), "uploads");
-const MIME = { ".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".mp4": "audio/mp4", ".ogg": "audio/ogg", ".oga": "audio/ogg", ".opus": "audio/opus", ".webm": "audio/webm", ".flac": "audio/flac", ".aac": "audio/aac" };
 
-async function* walk(dir) {
-  for (const e of await fs.readdir(dir, { withFileTypes: true })) {
-    const p = path.join(dir, e.name);
-    if (e.isDirectory()) yield* walk(p);
-    else if (e.isFile() && !e.name.startsWith(".")) yield p;
-  }
-}
+await mongoose.connect(process.env.MONGODB_URI, { dbName: process.env.MONGODB_DB || "asr_evals" });
+const samples = mongoose.connection.db.collection("samples");
+const todo = await samples
+  .find({ audioKey: { $not: /^blob:/ } }, { projection: { audioKey: 1, mimeType: 1, filename: 1 } })
+  .toArray();
+console.log(`${todo.length} sample(s) still on local storage; uploading to ${base}/blob/upload`);
 
-const container = new ContainerClient(uri);
-const files = [];
-for await (const f of walk(root)) files.push(f);
-console.log(`${files.length} file(s) in ./uploads`);
-
-let done = 0, skipped = 0, failed = 0, bytes = 0;
-const queue = [...files];
+let done = 0, missing = 0, failed = 0, bytes = 0;
+const queue = todo.slice(0, limit);
 async function worker() {
-  for (let f; (f = queue.shift()); ) {
-    const key = path.relative(root, f).split(path.sep).join("/");
-    const size = (await fs.stat(f)).size;
-    const blob = container.getBlockBlobClient(key);
+  for (let s; (s = queue.shift()); ) {
+    const file = path.join(root, s.audioKey);
+    let data;
     try {
-      const props = await blob.getProperties().catch(() => null);
-      if (props?.contentLength === size) {
-        skipped++;
-        continue;
-      }
-      if (!dry) await blob.uploadFile(f, { blobHTTPHeaders: { blobContentType: MIME[path.extname(f).toLowerCase()] ?? "application/octet-stream" } });
+      data = await fs.readFile(file);
+    } catch {
+      missing++;
+      console.error(`  MISSING ${s.audioKey} (sample ${s._id})`);
+      continue;
+    }
+    if (dry) {
       done++;
-      bytes += size;
-      if (done % 25 === 0) console.log(`  ${done + skipped}/${files.length}…`);
+      bytes += data.length;
+      continue;
+    }
+    try {
+      const fd = new FormData();
+      fd.append("file", new Blob([data], { type: s.mimeType || "application/octet-stream" }), path.basename(file));
+      const res = await fetch(`${base}/blob/upload`, { method: "POST", body: fd });
+      const text = await res.text();
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${text.slice(0, 200)}`);
+      const id = JSON.parse(text).uploadedFiles?.[0]?.file;
+      if (!id) throw new Error(`no id in response: ${text.slice(0, 200)}`);
+      await samples.updateOne({ _id: s._id, audioKey: s.audioKey }, { $set: { audioKey: `blob:${id}` } });
+      done++;
+      bytes += data.length;
+      if (done % 25 === 0 || queue.length === 0) console.log(`  ${done}/${Math.min(todo.length, limit)}… (${s.audioKey} → blob:${id})`);
     } catch (e) {
       failed++;
-      console.error(`  FAILED ${key}: ${e.message}`);
+      console.error(`  FAILED ${s.audioKey}: ${e.message}`);
     }
   }
 }
-await Promise.all(Array.from({ length: 8 }, worker));
-console.log(`${dry ? "Would upload" : "Uploaded"} ${done} (${(bytes / 1e9).toFixed(2)} GB), skipped ${skipped} already there, failed ${failed}.`);
+await Promise.all(Array.from({ length: 4 }, worker));
+console.log(`${dry ? "Would upload" : "Uploaded"} ${done} (${(bytes / 1e9).toFixed(2)} GB), missing locally ${missing}, failed ${failed}.`);
+await mongoose.disconnect();
 process.exit(failed ? 1 : 0);
