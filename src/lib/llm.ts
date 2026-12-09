@@ -27,7 +27,7 @@ export function llmConfigError(cfg: LlmConfig, what: string) {
 /** One chat completion whose reply must match `schema` (strict). Retries 429/5xx/network errors. */
 export async function chatJson<T>(
   cfg: LlmConfig,
-  opts: { system: string; user: string; schemaName: string; schema: object; temperature?: number; timeoutMs?: number }
+  opts: { system: string; user: string; schemaName: string; schema: object; temperature?: number; reasoningEffort?: string; timeoutMs?: number }
 ): Promise<T> {
   const body: Record<string, unknown> = {
     model: cfg.model,
@@ -38,6 +38,7 @@ export async function chatJson<T>(
     response_format: { type: "json_schema", json_schema: { name: opts.schemaName, strict: true, schema: opts.schema } },
   };
   if (opts.temperature != null) body.temperature = opts.temperature;
+  if (opts.reasoningEffort) body.reasoning_effort = opts.reasoningEffort;
   let lastErr: unknown;
   for (let attempt = 0; attempt < 4; attempt++) {
     if (attempt) await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
@@ -57,6 +58,12 @@ export async function chatJson<T>(
         // Reasoning models (o-series, gpt-5…) only accept the default temperature: retry without it.
         if (res.status === 400 && "temperature" in body && /temperature/i.test(text)) {
           delete body.temperature;
+          attempt--;
+          continue;
+        }
+        // Non-reasoning models (gpt-4.1…) reject reasoning_effort, and some models reject a given level: retry without it.
+        if (res.status === 400 && "reasoning_effort" in body && /reasoning/i.test(text)) {
+          delete body.reasoning_effort;
           attempt--;
           continue;
         }

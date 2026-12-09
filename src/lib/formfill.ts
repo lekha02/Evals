@@ -2,9 +2,9 @@
  * Form fill evaluation (unstructured transcript → structured form), run on top of an ASR run.
  *
  * For every scenario sample (src/lib/scenarios.ts) and every ASR model's transcript:
- *   1. extract  an OpenAI model fills the form from the transcript. Each field is described by its
- *               intent (or its label if it has none). It also lists "other information": useful facts
- *               that fit no field.
+ *   1. extract  an OpenAI model fills the form from the transcript, following the clinical-form-fill skill
+ *               (skills/clinical-form-fill/SKILL.md). Each field is described by its intent (or its label if
+ *               it has none). It also lists "other information": useful facts that fit no field.
  *   2. grade    each field vs the scenario's ground truth:
  *                 correct / partial / incorrect   both have a value (exact match after normalization,
  *                                                 otherwise an LLM grader decides)
@@ -13,15 +13,22 @@
  *                 correct_empty                   expected nothing, got nothing
  *               and checks which ground-truth extras the fill captured.
  *   Scenarios without ground truth (audio-only transcripts) have nothing to grade against: for those only,
- *   the reference transcript is filled once and that fill is used as the expected values.
+ *   the reference transcript is filled once (by the grader model) and that fill is used as the expected values.
  *
- * Env: FORMFILL_MODEL (default gpt-4.1-mini), FORMFILL_API_KEY / FORMFILL_BASE_URL (fall back to the
- *      judge/OpenAI settings), FORMFILL_CONCURRENCY (default 4).
+ * Fill models are chosen per pass (FORMFILL_MODELS lists the choices); each model's fill is kept on the result
+ * (formFillBy.<model>), so one run can compare models. Grading always uses the same model
+ * (FORMFILL_GRADER_MODEL), so the scores of different fill models are comparable.
+ *
+ * Env: FORMFILL_MODELS (choices, default gpt-5.4,gpt-6.1-terra,gpt-6.2-sol), FORMFILL_MODEL (default choice,
+ *      default the first of FORMFILL_MODELS), FORMFILL_GRADER_MODEL (default FORMFILL_MODEL),
+ *      FORMFILL_REASONING_EFFORT (optional: low/medium/high…),
+ *      FORMFILL_API_KEY / FORMFILL_BASE_URL (fall back to the judge/OpenAI settings), FORMFILL_CONCURRENCY (default 4).
  */
 import { Types } from "mongoose";
 import { conformValue, fieldInstruction, isListType, type FieldValue, type FormField } from "./forms";
 import { chatJson, llmConfig, llmConfigError } from "./llm";
 import { pool } from "./pool";
+import { loadSkill } from "./skills";
 import type { ExpectedField, ExtraInfo } from "./scenarios";
 import { Result, Run, Sample, Scenario } from "./schemas";
 
@@ -40,7 +47,9 @@ export type FieldOutcome = {
 };
 
 export type FormFillResult = {
-  model: string;
+  model: string; // the model that filled the form
+  graderModel?: string;
+  skill?: string; // name@version of the skill the fill followed
   graderVersion?: number;
   at: Date;
   fields: FieldOutcome[];
@@ -59,24 +68,26 @@ export type FormFillResult = {
   groundTruth?: "scenario" | "reference_fill";
 };
 
-export const formFillLlm = () => llmConfig("FORMFILL", "gpt-4.1-mini");
+const DEFAULT_MODELS = ["gpt-5.4", "gpt-6.1-terra", "gpt-6.2-sol"];
+/** The fill models offered in the UI (FORMFILL_MODELS, comma-separated; on Azure, deployment names). */
+export function formFillModels(): string[] {
+  const list = (process.env.FORMFILL_MODELS ?? "").split(",").map((m) => m.trim()).filter(Boolean);
+  const base = list.length ? list : DEFAULT_MODELS;
+  const def = process.env.FORMFILL_MODEL?.trim();
+  return def && !base.includes(def) ? [def, ...base] : base;
+}
+export const defaultFormFillModel = () => process.env.FORMFILL_MODEL?.trim() || formFillModels()[0];
+/** Endpoint + key for form fill, with the given fill model (default: FORMFILL_MODEL). */
+export const formFillLlm = (model?: string) => ({ ...llmConfig("FORMFILL", defaultFormFillModel()), ...(model ? { model } : {}) });
+/** The grader: one fixed model for every fill model, so their scores compare. */
+export const graderLlm = () => ({ ...formFillLlm(), model: process.env.FORMFILL_GRADER_MODEL?.trim() || formFillLlm().model });
 export const formFillConfigError = () => llmConfigError(formFillLlm(), "Form fill");
+/** Mongo field-name-safe key for a model name ("gpt-5.4" → "gpt-5_4"). */
+export const modelKey = (model: string) => model.replace(/[.$]/g, "_");
+const REASONING_EFFORT = () => process.env.FORMFILL_REASONING_EFFORT?.trim() || undefined;
 const CONCURRENCY = () => Math.max(1, Number(process.env.FORMFILL_CONCURRENCY) || 4);
 
 // ── 1. extraction ───────────────────────────────────────────────────────────
-
-const EXTRACT_SYSTEM = `You fill a structured clinical form from the transcript of a clinical conversation (consultation, ICU or ward admission, nursing assessment, handover).
-The transcript may come from speech recognition: it has no speaker labels and may contain recognition errors. Use context to interpret it, but never invent information.
-Rules:
-- Fill a field only if the conversation states the information. Otherwise leave it empty (values = []).
-- Each field says what to look for (its intent). Follow it exactly.
-- If something is corrected later in the conversation, use the final, corrected value.
-- select fields: use exactly one of the listed option values. boolean fields: "yes" or "no". number fields: digits only, in the field's unit.
-- A field marked "Only applies when…" stays empty unless that condition is true.
-- list fields: one item per entry (e.g. one item per drug with its dose, frequency and duration).
-- Other fields: one concise value (values has one item). Keep numbers and units as spoken.
-- evidence: a short quote from the transcript that supports the value ("" if empty).
-- other_information: every clinically or administratively useful fact in the conversation that NONE of the form's fields captures (skip greetings and small talk). One fact per item.`;
 
 function extractSchema(keys: string[]) {
   return {
@@ -89,8 +100,9 @@ function extractSchema(keys: string[]) {
         items: {
           type: "object",
           additionalProperties: false,
-          required: ["key", "values", "evidence"],
-          properties: { key: { type: "string", enum: keys }, values: { type: "array", items: { type: "string" } }, evidence: { type: "string" } },
+          // evidence before values: the model quotes first, then derives the value from the quote.
+          required: ["key", "evidence", "values"],
+          properties: { key: { type: "string", enum: keys }, evidence: { type: "string" }, values: { type: "array", items: { type: "string" } } },
         },
       },
       other_information: {
@@ -106,25 +118,37 @@ function extractSchema(keys: string[]) {
   };
 }
 
-type Extracted = { values: Map<string, { value: FieldValue; evidence: string }>; otherInfo: ExtraInfo[] };
+export const FORM_FILL_SKILL = "clinical-form-fill";
+export const skillTag = () => {
+  const s = loadSkill(FORM_FILL_SKILL);
+  return `${s.name}@${s.version}`;
+};
 
-/** Fill the form from a transcript. Exported so it can be reused outside runs (e.g. a CLI). */
-export async function extractForm(fields: FormField[], transcript: string): Promise<Extracted> {
-  const out = await chatJson<{ fields: { key: string; values: string[]; evidence: string }[]; other_information: ExtraInfo[] }>(formFillLlm(), {
-    system: EXTRACT_SYSTEM,
+type Extracted = {
+  model: string;
+  values: Map<string, { value: FieldValue; evidence: string }>;
+  otherInfo: ExtraInfo[];
+};
+
+/** Fill the form from a transcript with the clinical-form-fill skill. Exported so it can be reused outside runs (e.g. a CLI). */
+export async function extractForm(fields: FormField[], transcript: string, model?: string): Promise<Extracted> {
+  const cfg = formFillLlm(model);
+  const out = await chatJson<{ fields: { key: string; values: string[]; evidence: string }[]; other_information: ExtraInfo[] }>(cfg, {
+    system: loadSkill(FORM_FILL_SKILL).instructions,
     user: `FORM FIELDS:\n${fields.map((f) => `- ${fieldInstruction(f, fields)}`).join("\n")}\n\nTRANSCRIPT:\n${transcript}`,
     schemaName: "form_fill",
     schema: extractSchema(fields.map((f) => f.key)),
     temperature: 0,
+    reasoningEffort: REASONING_EFFORT(),
   });
-  const values = new Map<string, { value: FieldValue; evidence: string }>();
+  const values: Extracted["values"] = new Map();
   for (const f of fields) {
     const got = out.fields.find((x) => x.key === f.key);
     const vals = (got?.values ?? []).map((v) => v.trim()).filter(Boolean);
     const raw: FieldValue = !vals.length ? null : isListType(f.type) ? vals : vals.join("; ");
     values.set(f.key, { value: conformValue(f, raw, []), evidence: got?.evidence ?? "" });
   }
-  return { values, otherInfo: out.other_information ?? [] };
+  return { model: cfg.model, values, otherInfo: out.other_information ?? [] };
 }
 
 // ── 2. grading ──────────────────────────────────────────────────────────────
@@ -228,10 +252,10 @@ export async function gradeForm(
     if (isEmpty(e)) return { ...base, status: "hallucinated", score: 0 };
     if (isEmpty(p.value)) return { ...base, status: "missed", score: 0 };
     if (exactMatch(e, p.value)) return { ...base, status: "correct", score: 1 };
-    return { ...base, status: "incorrect", score: 0, note: "(grading…)" };
+    return { ...base, status: "incorrect", score: 0, note: GRADING };
   });
 
-  const pending = outcomes.filter((o) => o.note === "(grading…)");
+  const pending = outcomes.filter((o) => o.note === GRADING);
   // Fields another transcript already sent (or is sending) to the grader with the same values reuse that verdict.
   const waits = new Map<string, Promise<Verdict>>();
   const own = new Map<string, { resolve: (v: Verdict) => void; reject: (e: unknown) => void; ck: string }>();
@@ -276,7 +300,7 @@ export async function gradeForm(
       `ALL PREDICTED FIELD VALUES:\n${outcomes.filter((o) => !isEmpty(o.predicted)).map((o) => `- ${o.key}: ${showValue(o.predicted)}`).join("\n") || "(none)"}`,
     ].join("\n\n");
     try {
-      const g = await chatJson<{ fields: { key: string; verdict: Verdict["verdict"]; note: string }[]; extras: { index: number; captured: boolean }[] }>(formFillLlm(), {
+      const g = await chatJson<{ fields: { key: string; verdict: Verdict["verdict"]; note: string }[]; extras: { index: number; captured: boolean }[] }>(graderLlm(), {
         system: GRADE_SYSTEM,
         user,
         schemaName: "form_fill_grade",
@@ -304,10 +328,12 @@ export async function gradeForm(
     o.score = v.verdict === "correct" ? 1 : v.verdict === "partial" ? 0.5 : 0;
     o.note = v.note;
   }
-  return summarize(outcomes, ex.otherInfo, extrasOut);
+  return summarize(ex.model, outcomes, ex.otherInfo, extrasOut);
 }
 
-function summarize(fields: FieldOutcome[], otherInfo: ExtraInfo[], extras: FormFillResult["extras"]): FormFillResult {
+const GRADING = "(grading…)";
+
+function summarize(model: string, fields: FieldOutcome[], otherInfo: ExtraInfo[], extras: FormFillResult["extras"]): FormFillResult {
   const counts = Object.fromEntries(FIELD_STATUSES.map((s) => [s, fields.filter((f) => f.status === s).length])) as Record<FieldStatus, number>;
   const expectedFilled = fields.filter((f) => !isEmpty(f.expected));
   const predictedFilled = fields.filter((f) => !isEmpty(f.predicted));
@@ -316,7 +342,9 @@ function summarize(fields: FieldOutcome[], otherInfo: ExtraInfo[], extras: FormF
   const recall = expectedFilled.length ? sum(expectedFilled) / expectedFilled.length : null;
   const f1 = precision != null && recall != null && precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : null;
   return {
-    model: formFillLlm().model,
+    model,
+    graderModel: graderLlm().model,
+    skill: skillTag(),
     graderVersion: GRADER_VERSION,
     at: new Date(),
     fields,
@@ -324,7 +352,12 @@ function summarize(fields: FieldOutcome[], otherInfo: ExtraInfo[], extras: FormF
     unfilled: fields.filter((f) => isEmpty(f.predicted)).map((f) => f.key),
     otherInfo,
     extras,
-    counts: { ...counts, total: fields.length, expectedFilled: expectedFilled.length, predictedFilled: predictedFilled.length },
+    counts: {
+      ...counts,
+      total: fields.length,
+      expectedFilled: expectedFilled.length,
+      predictedFilled: predictedFilled.length,
+    },
     precision,
     recall,
     f1,
@@ -337,10 +370,11 @@ function summarize(fields: FieldOutcome[], otherInfo: ExtraInfo[], extras: FormF
 export async function evaluateTranscript(
   scenario: { form: { fields: FormField[] }; expected: ExpectedField[]; extras: ExtraInfo[] },
   transcript: string,
-  cache?: { map: GradeCache; scope: string }
+  cache?: { map: GradeCache; scope: string },
+  model?: string
 ) {
   const fields = scenario.form.fields;
-  return gradeForm(fields, scenario.expected, await extractForm(fields, transcript), scenario.extras, cache);
+  return gradeForm(fields, scenario.expected, await extractForm(fields, transcript, model), scenario.extras, cache);
 }
 
 /** The scenario's ground truth, or (without one) the reference-transcript fill used as ground truth. */
@@ -354,10 +388,13 @@ export function truthFor(sc: ScenarioLean): { form: { fields: FormField[] }; exp
   };
 }
 
-/** Scenarios without ground truth only: the reference transcript's fill, used as their expected values. */
+/**
+ * Scenarios without ground truth only: the reference transcript's fill, used as their expected values.
+ * Filled by the grader model, so every fill model is scored against the same expected values.
+ */
 export async function referenceFill(sc: ScenarioLean): Promise<FormFillResult> {
   const fields = sc.form.fields;
-  const ex = await extractForm(fields, sc.reference);
+  const ex = await extractForm(fields, sc.reference, graderLlm().model);
   const asTruth: ExpectedField[] = fields.map((f) => ({ key: f.key, value: ex.values.get(f.key)?.value ?? null, evidence: [] }));
   return { ...(await gradeForm(fields, asTruth, ex, [])), groundTruth: "reference_fill" };
 }
@@ -368,13 +405,26 @@ const g = globalThis as unknown as { __activeFormFills?: Set<string> };
 const activeFills: Set<string> = (g.__activeFormFills ??= new Set());
 export const isFormFilling = (runId: string) => activeFills.has(runId);
 
+/** Every model's fill on a stored result: formFillBy, plus a legacy single formFill from before per-model storage. */
+export function fillsOf(r: { formFill?: unknown; formFillBy?: unknown }): Record<string, FormFillResult> {
+  const by = { ...((r.formFillBy as Record<string, FormFillResult> | undefined) ?? {}) };
+  const legacy = r.formFill as FormFillResult | undefined;
+  if (legacy?.model && !by[modelKey(legacy.model)]) by[modelKey(legacy.model)] = legacy;
+  return by;
+}
+/** The light part of a fill that summaryFromCounts reads, stored per model in formFillLite. */
+const lite = (ff: FormFillResult) => ({ model: ff.model, counts: ff.counts, extras: (ff.extras ?? []).map((x) => ({ captured: x.captured })) });
+
 type ScenarioLean = { _id: Types.ObjectId; form: { fields: FormField[] }; expected: ExpectedField[]; extras: ExtraInfo[]; reference: string; refFill?: FormFillResult };
 
 /**
- * Form-fill every successful transcript of a run whose sample came from a scenario.
- * `force` redoes transcripts (and baseline reference fills) that already have one.
+ * Form-fill every successful transcript of a run whose sample came from a scenario, with one fill model.
+ * `force` redoes the transcripts that already have a fill by this model. It never redoes the baseline reference
+ * fills: they are the expected values every fill model is scored against, so redoing them for one model's redo
+ * would leave the other models scored against different expected values. They are filled only when missing or
+ * when the grader model changes.
  */
-export async function formFillRun(runId: string, { force = false } = {}) {
+export async function formFillRun(runId: string, { force = false, model = defaultFormFillModel() }: { force?: boolean; model?: string } = {}) {
   const cfgErr = formFillConfigError();
   if (cfgErr) throw new Error(cfgErr);
   if (activeFills.has(runId)) return;
@@ -387,14 +437,17 @@ export async function formFillRun(runId: string, { force = false } = {}) {
     const scenarioBySample = new Map(samples.map((s) => [String(s._id), String(s.scenarioId)]));
     const scenarios = (await Scenario.find({ _id: { $in: [...new Set(scenarioBySample.values())] } }).lean()) as unknown as ScenarioLean[];
     const scById = new Map(scenarios.map((s) => [String(s._id), s]));
-    const model = formFillLlm().model;
+    const k = modelKey(model);
+    const graderModel = graderLlm().model;
 
     const filter: Record<string, unknown> = { runId: new Types.ObjectId(runId), error: "", sampleId: { $in: samples.map((s) => s._id) } };
-    if (!force) filter["formFill.accuracy"] = { $exists: false };
-    const todo = await Result.find(filter, { sampleId: 1, hypothesis: 1 }).lean();
-    // Only scenarios without ground truth need the reference transcript filled (as their expected values).
-    const refTodo = scenarios.filter((s) => s.form?.fields?.length && !s.expected?.length && (force || !s.refFill || s.refFill.model !== model));
-    await Run.updateOne({ _id: runId }, { formFillStatus: "running", formFillDone: 0, formFillTotal: todo.length + refTodo.length, formFillFailed: 0, formFillError: "" });
+    const all = await Result.find(filter, { sampleId: 1, hypothesis: 1, [`formFillLite.${k}`]: 1, "formFill.model": 1, "formFill.accuracy": 1 }).lean();
+    const has = (r: (typeof all)[number]) =>
+      !!(r.formFillLite as Record<string, unknown> | undefined)?.[k] || ((r.formFill as FormFillResult | undefined)?.model === model && (r.formFill as FormFillResult).accuracy != null);
+    const todo = force ? all : all.filter((r) => !has(r));
+    // Only scenarios without ground truth need the reference transcript filled (as their expected values), by the grader.
+    const refTodo = scenarios.filter((s) => s.form?.fields?.length && !s.expected?.length && (!s.refFill || s.refFill.model !== graderModel));
+    await Run.updateOne({ _id: runId }, { formFillStatus: "running", formFillModel: model, formFillDone: 0, formFillTotal: todo.length + refTodo.length, formFillFailed: 0, formFillError: "" });
 
     let firstErr = "";
     const fail = async (e: unknown) => {
@@ -421,12 +474,16 @@ export async function formFillRun(runId: string, { force = false } = {}) {
         if (!sc?.form?.fields?.length) throw new Error("Scenario or its form is missing");
         const truth = sc ? truthFor(sc) : null;
         if (!truth) throw new Error("No ground truth and no reference-transcript form fill for this scenario");
-        const ff: FormFillResult = { ...(await evaluateTranscript(truth, r.hypothesis ?? "", { map: grades, scope: String(sc._id) })), groundTruth: sc!.expected?.length ? "scenario" : "reference_fill" };
-        await Result.updateOne({ _id: r._id }, { $set: { formFill: ff, formFillError: "" } });
+        const ff: FormFillResult = { ...(await evaluateTranscript(truth, r.hypothesis ?? "", { map: grades, scope: String(sc._id) }, model)), groundTruth: sc!.expected?.length ? "scenario" : "reference_fill" };
+        // formFill = the latest fill (home-page stats, sample list); formFillBy keeps one per fill model.
+        await Result.updateOne(
+          { _id: r._id },
+          { $set: { formFill: ff, formFillError: "", [`formFillBy.${k}`]: ff, [`formFillLite.${k}`]: lite(ff), [`formFillErrorBy.${k}`]: "" } }
+        );
         await Run.updateOne({ _id: runId }, { $inc: { formFillDone: 1 } });
       } catch (e) {
         const msg = await fail(e);
-        await Result.updateOne({ _id: r._id }, { $set: { formFillError: msg } });
+        await Result.updateOne({ _id: r._id }, { $set: { formFillError: msg, [`formFillErrorBy.${k}`]: msg } });
       }
     });
     const total = todo.length + refTodo.length;
@@ -497,8 +554,24 @@ export function aggregate(name: string, modelId: string, list: FormFillResult[])
 }
 
 /** What summaryFromCounts reads from a stored FormFillResult: project only these for a fast query. */
-export const COUNTS_PROJECTION = { "formFill.counts": 1, "formFill.extras.captured": 1 } as const;
+/** What litesOf needs: every fill model's light counts, plus the legacy latest fill's. */
+export const COUNTS_PROJECTION = { formFillLite: 1, "formFill.model": 1, "formFill.counts": 1, "formFill.extras.captured": 1 } as const;
+/** Results with at least one fill (per-model or legacy). */
+export const HAS_FILL = { $or: [{ "formFill.counts": { $exists: true } }, { formFillLite: { $exists: true } }] };
 type CountsOnly = { counts: FormFillResult["counts"]; extras?: { captured: boolean }[] };
+export type Lite = CountsOnly & { model: string };
+/** One result's light counts per fill model; results filled before per-model storage only have formFill. */
+export function litesOf(r: { formFill?: unknown; formFillLite?: unknown }): Lite[] {
+  const by = { ...((r.formFillLite as Record<string, Lite> | undefined) ?? {}) };
+  const legacy = r.formFill as Lite | undefined;
+  if (legacy?.model && legacy.counts && !by[modelKey(legacy.model)]) by[modelKey(legacy.model)] = legacy;
+  return Object.values(by).filter((l) => l?.model && l.counts);
+}
+/** Sort fill model names: FORMFILL_MODELS order first, then the rest (e.g. gpt-4.1-mini) by name. */
+export function sortFillModels(names: string[]) {
+  const choices = formFillModels();
+  return [...names].sort((a, b) => (choices.indexOf(a) + 1 || 99) - (choices.indexOf(b) + 1 || 99) || a.localeCompare(b));
+}
 
 /**
  * Same numbers as aggregate(), from each result's stored status counts instead of its field list (a tenth of

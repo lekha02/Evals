@@ -1,5 +1,7 @@
+import mongoose from "mongoose";
+import { after } from "next/server";
 import { handler } from "@/lib/api";
-import { COUNTS_PROJECTION, summaryFromCounts } from "@/lib/formfill";
+import { COUNTS_PROJECTION, HAS_FILL, litesOf, sortFillModels, summaryFromCounts, type Lite } from "@/lib/formfill";
 import { AsrModel, Dataset, FormTemplate, Result, Run, Sample, Scenario } from "@/lib/schemas";
 
 const LANG_LABEL: Record<string, string> = { en: "English", hi: "Hindi", te: "Telugu" };
@@ -22,25 +24,85 @@ const rate = (num: number, den: number) => (den > 0 ? num / den : null);
  *   languages    transcriptions per language (en / hi / te …). A sample's language is its scenario's
  *                (a dataset can mix languages), else its dataset's.
  *   leaderboard  per language (+ "all"): corpus WER / CER / CTER per ASR model over all its results
- *   formFill     per form template × language (+ "all"): form-fill metrics per ASR model
+ *   formFill     per form template × language (+ "all"): form-fill metrics per fill model × ASR model
  */
-// Stats scan every result, so they are computed at most once per TTL and shared by concurrent requests.
+// Stats scan every result (several seconds), so the finished numbers are kept in two places:
+//   - this instance's memory, for TTL_MS;
+//   - a snapshot document in Mongo, shared by every server instance. On Vercel each new instance starts with
+//     empty memory, so without it most visits would recompute from scratch.
+// A snapshot older than TTL_MS is still returned at once (the dashboard is never blocked on it) and recomputed
+// after the response, so the next visit sees fresh numbers. Only the very first visit ever waits.
 const TTL_MS = 30_000;
-const g = globalThis as unknown as { __statsCache?: { at: number; promise: Promise<unknown> } };
+const SNAPSHOT_ID = "dashboard";
+type Stats = Awaited<ReturnType<typeof computeStats>>;
+const g = globalThis as unknown as { __statsMem?: { at: number; data: Stats }; __statsRefresh?: Promise<Stats> };
+
+const snapshots = () => mongoose.connection.db!.collection<{ _id: string; at: Date; data: Stats }>("stats_cache");
+
+/** Recompute, save the snapshot, update memory. Concurrent callers share one computation. */
+function refresh(): Promise<Stats> {
+  g.__statsRefresh ??= (async () => {
+    try {
+      const data = await computeStats();
+      const at = new Date();
+      g.__statsMem = { at: at.getTime(), data };
+      await snapshots().updateOne({ _id: SNAPSHOT_ID }, { $set: { at, data } }, { upsert: true });
+      return data;
+    } finally {
+      g.__statsRefresh = undefined;
+    }
+  })();
+  return g.__statsRefresh;
+}
 
 export const GET = handler(async () => {
-  const c = g.__statsCache;
-  if (!c || Date.now() - c.at > TTL_MS) {
-    const promise = computeStats();
-    g.__statsCache = { at: Date.now(), promise };
-    promise.catch(() => {
-      if (g.__statsCache?.promise === promise) g.__statsCache = undefined; // don't cache failures
-    });
+  const mem = g.__statsMem;
+  if (mem && Date.now() - mem.at <= TTL_MS) return Response.json(mem.data);
+
+  const snap = await snapshots().findOne({ _id: SNAPSHOT_ID });
+  if (!snap) return Response.json(await refresh()); // first visit ever: nothing to show yet
+
+  if (Date.now() - snap.at.getTime() > TTL_MS) {
+    after(() => refresh().catch((e) => console.error("stats refresh failed", e)));
+  } else {
+    g.__statsMem = { at: snap.at.getTime(), data: snap.data };
   }
-  return Response.json(await g.__statsCache!.promise);
+  return Response.json(snap.data);
 });
 
 async function computeStats() {
+  // The two Result scans are the slow part: start them first and let everything else run alongside.
+  const groupsP = Result.aggregate<{ _id: { run: unknown; model: unknown; sample: unknown } } & Sums>([
+    {
+      $group: {
+        _id: { run: "$runId", model: "$modelId", sample: "$sampleId" },
+        transcriptions: { $sum: { $cond: [{ $eq: [{ $ifNull: ["$error", ""] }, ""] }, 1, 0] } },
+        failed: { $sum: { $cond: [{ $eq: [{ $ifNull: ["$error", ""] }, ""] }, 0, 1] } },
+        audioSec: { $sum: { $ifNull: ["$durationSec", 0] } },
+        scored: { $sum: { $cond: [{ $and: [{ $eq: [{ $ifNull: ["$error", ""] }, ""] }, { $gt: ["$refWords", 0] }] }, 1, 0] } },
+        wordErrors: { $sum: { $cond: [{ $eq: [{ $ifNull: ["$error", ""] }, ""] }, { $add: [{ $ifNull: ["$substitutions", 0] }, { $ifNull: ["$deletions", 0] }, { $ifNull: ["$insertions", 0] }] }, 0] } },
+        refWords: { $sum: { $cond: [{ $eq: [{ $ifNull: ["$error", ""] }, ""] }, { $ifNull: ["$refWords", 0] }, 0] } },
+        charErrors: { $sum: { $cond: [{ $eq: [{ $ifNull: ["$error", ""] }, ""] }, { $ifNull: ["$charErrors", 0] }, 0] } },
+        refChars: { $sum: { $cond: [{ $eq: [{ $ifNull: ["$error", ""] }, ""] }, { $ifNull: ["$refChars", 0] }, 0] } },
+        termErrors: { $sum: { $cond: [{ $eq: [{ $ifNull: ["$error", ""] }, ""] }, { $ifNull: ["$termErrors", 0] }, 0] } },
+        termCount: { $sum: { $cond: [{ $eq: [{ $ifNull: ["$error", ""] }, ""] }, { $ifNull: ["$termCount", 0] }, 0] } },
+      },
+    },
+  ]).exec();
+  // Form fill: only the status counts per fill model, not the field values (a tenth of the data).
+  const fillsP = Result.find(HAS_FILL, { runId: 1, modelId: 1, sampleId: 1, ...COUNTS_PROJECTION }).lean().exec();
+  // Samples → their scenarios, alongside the scans.
+  const samplesP = Sample.find({}, { datasetId: 1, scenarioId: 1, durationSec: 1 })
+    .lean()
+    .exec()
+    .then(async (allSamples) => ({
+      allSamples,
+      scenarios: await Scenario.find({ _id: { $in: allSamples.map((s) => s.scenarioId).filter(Boolean) } }, { "params.language": 1, formTemplateId: 1 }).lean(),
+    }));
+  // Don't leave a rejection unhandled if an earlier await throws first.
+  // (.exec() above: a Mongoose query runs again each time it is awaited; a promise runs once.)
+  for (const p of [groupsP, fillsP, samplesP]) p.catch(() => {});
+
   const [models, datasets, runs, forms] = await Promise.all([
     AsrModel.find({}, { name: 1 }).lean(),
     Dataset.find({}, { language: 1 }).lean(),
@@ -52,9 +114,9 @@ async function computeStats() {
   const runIds = new Set(runs.map((r) => String(r._id)));
 
   // Language per sample: the scenario's language, else the dataset's.
-  const allSamples = await Sample.find({}, { datasetId: 1, scenarioId: 1, durationSec: 1 }).lean();
+  const { allSamples, scenarios } = await samplesP;
   const scLang = new Map(
-    (await Scenario.find({ _id: { $in: allSamples.map((s) => s.scenarioId).filter(Boolean) } }, { "params.language": 1, formTemplateId: 1 }).lean()).map((s) => [
+    scenarios.map((s) => [
       String(s._id),
       { lang: String((s.params as { language?: string } | undefined)?.language || "").toLowerCase(), form: String(s.formTemplateId) },
     ])
@@ -75,23 +137,7 @@ async function computeStats() {
   const runsByLang = new Map<string, Set<string>>(); // a run counts once under every language it contains
 
   // ── transcription counts + error rates, summed in Mongo per (run, model, sample) ──
-  const groups = await Result.aggregate<{ _id: { run: unknown; model: unknown; sample: unknown } } & Sums>([
-    {
-      $group: {
-        _id: { run: "$runId", model: "$modelId", sample: "$sampleId" },
-        transcriptions: { $sum: { $cond: [{ $eq: [{ $ifNull: ["$error", ""] }, ""] }, 1, 0] } },
-        failed: { $sum: { $cond: [{ $eq: [{ $ifNull: ["$error", ""] }, ""] }, 0, 1] } },
-        audioSec: { $sum: { $ifNull: ["$durationSec", 0] } },
-        scored: { $sum: { $cond: [{ $and: [{ $eq: [{ $ifNull: ["$error", ""] }, ""] }, { $gt: ["$refWords", 0] }] }, 1, 0] } },
-        wordErrors: { $sum: { $cond: [{ $eq: [{ $ifNull: ["$error", ""] }, ""] }, { $add: [{ $ifNull: ["$substitutions", 0] }, { $ifNull: ["$deletions", 0] }, { $ifNull: ["$insertions", 0] }] }, 0] } },
-        refWords: { $sum: { $cond: [{ $eq: [{ $ifNull: ["$error", ""] }, ""] }, { $ifNull: ["$refWords", 0] }, 0] } },
-        charErrors: { $sum: { $cond: [{ $eq: [{ $ifNull: ["$error", ""] }, ""] }, { $ifNull: ["$charErrors", 0] }, 0] } },
-        refChars: { $sum: { $cond: [{ $eq: [{ $ifNull: ["$error", ""] }, ""] }, { $ifNull: ["$refChars", 0] }, 0] } },
-        termErrors: { $sum: { $cond: [{ $eq: [{ $ifNull: ["$error", ""] }, ""] }, { $ifNull: ["$termErrors", 0] }, 0] } },
-        termCount: { $sum: { $cond: [{ $eq: [{ $ifNull: ["$error", ""] }, ""] }, { $ifNull: ["$termCount", 0] }, 0] } },
-      },
-    },
-  ]);
+  const groups = await groupsP;
 
   const byLang = new Map<string, Sums>();
   const byLangModel = new Map<string, Map<string, Sums>>(); // lang ("all" too) → model → sums
@@ -138,30 +184,36 @@ async function computeStats() {
   );
 
   // ── form fill per form template × language × model ──
-  // Only the status counts, not the field values: a tenth of the data.
-  const fills = await Result.find({ "formFill.counts": { $exists: true } }, { runId: 1, modelId: 1, sampleId: 1, ...COUNTS_PROJECTION }).lean();
+  const fills = await fillsP;
   const formName = new Map(forms.map((f) => [String(f._id), f.name]));
 
-  type Fill = Parameters<typeof summaryFromCounts>[2][number];
-  const buckets = new Map<string, { form: string; lang: string; model: string; list: Fill[] }>();
+  // One bucket per form × language × fill model × ASR model. A transcript filled by two fill models counts once
+  // under each, so the models are compared on their own fills.
+  const buckets = new Map<string, { form: string; lang: string; fillModel: string; model: string; list: Lite[] }>();
+  let formFills = 0;
   for (const r of fills) {
     const lang = sampleLang.get(String(r.sampleId));
     const formId = sampleForm.get(String(r.sampleId));
     if (!runIds.has(String(r.runId)) || !lang || !formId) continue;
     const form = formName.get(formId) ?? "(deleted form)";
-    for (const l of [lang, "all"]) {
-      const key = `${form}\u0000${l}\u0000${r.modelId}`;
-      const b = buckets.get(key) ?? { form, lang: l, model: String(r.modelId), list: [] };
-      b.list.push(r.formFill as unknown as Fill);
-      buckets.set(key, b);
+    for (const lite of litesOf(r)) {
+      formFills++;
+      for (const l of [lang, "all"]) {
+        const key = `${form}\u0000${l}\u0000${lite.model}\u0000${r.modelId}`;
+        const b = buckets.get(key) ?? { form, lang: l, fillModel: lite.model, model: String(r.modelId), list: [] };
+        b.list.push(lite);
+        buckets.set(key, b);
+      }
     }
   }
-  const formFill: { form: string; lang: string; rows: ReturnType<typeof summaryFromCounts>[] }[] = [];
+  type Row = ReturnType<typeof summaryFromCounts> & { fillModel: string };
+  const formFill: { form: string; lang: string; fillModels: string[]; rows: Row[] }[] = [];
   for (const b of buckets.values()) {
     let grp = formFill.find((x) => x.form === b.form && x.lang === b.lang);
-    if (!grp) formFill.push((grp = { form: b.form, lang: b.lang, rows: [] }));
-    grp.rows.push(summaryFromCounts(modelName.get(b.model) ?? "(deleted model)", b.model, b.list));
+    if (!grp) formFill.push((grp = { form: b.form, lang: b.lang, fillModels: [], rows: [] }));
+    grp.rows.push({ ...summaryFromCounts(modelName.get(b.model) ?? "(deleted model)", b.model, b.list), fillModel: b.fillModel });
   }
+  for (const grp of formFill) grp.fillModels = sortFillModels([...new Set(grp.rows.map((r) => r.fillModel))]);
   formFill.sort((a, b) => a.form.localeCompare(b.form));
 
   const total = [...byLang.values()].reduce((a, s) => (add(a, s), a), zero());
@@ -176,7 +228,7 @@ async function computeStats() {
       transcriptions: total.transcriptions,
       failed: total.failed,
       audioSec: total.audioSec,
-      formFills: fills.length,
+      formFills,
     },
     languages,
     leaderboard,

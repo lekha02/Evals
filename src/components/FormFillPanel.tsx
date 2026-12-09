@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { Button, Card, ErrorNote, Select, api, cx, fmt, jsonInit, tdCls, thCls, useApi } from "./ui";
 
 type FieldValue = string | string[] | null;
@@ -24,9 +24,14 @@ type Data = {
   failed: number;
   error: string;
   running: boolean;
+  runningModel: string;
+  models: string[]; // fill models to choose from (FORMFILL_MODELS)
+  defaultModel: string;
+  graderModel: string;
+  skill: string;
   scenarioSamples: number;
   baselineSamples?: number;
-  summary: Summary[];
+  byModel: { model: string; summary: Summary[] }[]; // one entry per fill model that has run
 };
 
 const TONE: Record<Status, string> = {
@@ -44,13 +49,15 @@ export function FormFillPanel({ runId, runActive, datasetId, requested }: { runI
   const [poll, setPoll] = useState(false);
   const { data, error, reload } = useApi<Data>(`/api/runs/${runId}/formfill`, poll || runActive ? 3000 : undefined);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [picked, setPicked] = useState("");
   if (data && poll !== data.running) setPoll(data.running);
+  const model = picked || data?.defaultModel || "";
 
   async function start(force: boolean) {
-    if (force && !confirm("Redo the form fill for every transcript and the reference? (2 OpenAI calls per transcript)")) return;
+    if (force && !confirm(`Redo the ${model} form fill for every transcript? (2 OpenAI calls per transcript)`)) return;
     setActionError(null);
     try {
-      await api(`/api/runs/${runId}/formfill`, jsonInit("POST", { force }));
+      await api(`/api/runs/${runId}/formfill`, jsonInit("POST", { force, model }));
       setPoll(true);
       reload();
     } catch (e) {
@@ -64,7 +71,9 @@ export function FormFillPanel({ runId, runActive, datasetId, requested }: { runI
     if (!requested && !data.error) return null;
     return <LinkToForm datasetId={datasetId} runActive={runActive} onLinked={() => start(false)} />;
   }
-  const hasAny = data.summary.some((s) => s.transcripts > 0);
+  const hasAny = data.byModel.some((b) => b.summary.some((s) => s.transcripts > 0));
+  const done = (m: string) => data.byModel.some((b) => b.model === m && b.summary.some((s) => s.transcripts > 0));
+  const compare = data.byModel.length > 1;
 
   return (
     <Card
@@ -72,7 +81,14 @@ export function FormFillPanel({ runId, runActive, datasetId, requested }: { runI
       className="mb-6"
       actions={
         <>
-          {!runActive && !data.running && <Button variant="secondary" onClick={() => start(hasAny)}>{hasAny ? "Redo form fill" : "Run form fill"}</Button>}
+          {!runActive && !data.running && (
+            <>
+              <Select value={model} onChange={(e) => setPicked(e.target.value)} className="w-44" title="Model that fills the form">
+                {data.models.map((m) => <option key={m} value={m}>{m}{done(m) ? " ✓" : ""}</option>)}
+              </Select>
+              <Button variant="secondary" onClick={() => start(done(model))}>{done(model) ? `Redo with ${model}` : `Fill with ${model}`}</Button>
+            </>
+          )}
           {hasAny && <a href={`/api/runs/${runId}/formfill?format=csv`}><Button variant="secondary">CSV</Button></a>}
         </>
       }
@@ -82,7 +98,7 @@ export function FormFillPanel({ runId, runActive, datasetId, requested }: { runI
           <div className="h-2 flex-1 overflow-hidden rounded bg-zinc-200 dark:bg-zinc-800">
             <div className="h-full bg-teal-600 transition-all" style={{ width: `${data.total ? (data.done / data.total) * 100 : 0}%` }} />
           </div>
-          <span className="tabular-nums text-zinc-500">{data.done}/{data.total}</span>
+          <span className="tabular-nums text-zinc-500">{data.runningModel && `${data.runningModel} · `}{data.done}/{data.total}</span>
         </div>
       )}
       <ErrorNote error={actionError || (!data.running ? data.error : null)} />
@@ -96,6 +112,7 @@ export function FormFillPanel({ runId, runActive, datasetId, requested }: { runI
             <table className="w-full whitespace-nowrap text-sm">
               <thead>
                 <tr>
+                  {compare && <th className={thCls} title="Model that filled the form">Fill model</th>}
                   <th className={thCls}>Transcript source</th>
                   <th className={`${thCls} text-right`} title="Form fields scored (summed over the scenarios in this row)">Fields</th>
                   <th className={`${thCls} text-right`} title="Fields the fill gave a value">Filled</th>
@@ -109,8 +126,11 @@ export function FormFillPanel({ runId, runActive, datasetId, requested }: { runI
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-100 tabular-nums dark:divide-zinc-800">
-                {data.summary.map((s) => (
-                  <tr key={s.modelId}>
+                {data.byModel.map((b) => (
+                  <Fragment key={b.model}>
+                {b.summary.map((s, i) => (
+                  <tr key={s.modelId} className={cx(compare && i === 0 && "border-t-2 border-zinc-300 dark:border-zinc-700")}>
+                    {compare && <td className={cx(tdCls, "font-mono text-xs", i > 0 && "text-transparent")}>{b.model}</td>}
                     <td className={`${tdCls} font-medium`}>{s.name}<span className="ml-1 text-xs font-normal text-zinc-400">{s.transcripts}</span></td>
                     <td className={`${tdCls} text-right`}>{s.fields}</td>
                     <td className={`${tdCls} text-right`}>{s.filled ?? "—"}</td>
@@ -123,16 +143,22 @@ export function FormFillPanel({ runId, runActive, datasetId, requested }: { runI
                     <td className={`${tdCls} text-right`}>{fmt.pct(s.extrasRecall)}</td>
                   </tr>
                 ))}
+                  </Fragment>
+                ))}
               </tbody>
             </table>
           </div>
           {(data.baselineSamples ?? 0) > 0 && (
             <p className="mt-2 rounded-md border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-800 dark:border-sky-900 dark:bg-sky-950 dark:text-sky-300">
-              {data.baselineSamples} scenario(s) have no ground truth (audio-only transcripts). For those, each model&apos;s form fill is scored against the form fill of the reference transcript: accuracy = agreement with that fill, missed = the reference fill had a value and the model&apos;s didn&apos;t, hallucinated = the model&apos;s fill had a value the reference fill didn&apos;t. Add ground truth on the scenario page to score it.
+              {data.baselineSamples} scenario(s) have no ground truth (audio-only transcripts). For those, each form fill is scored against the form fill of the reference transcript (by the grader model, {data.graderModel}): accuracy = agreement with that fill, missed = the reference fill had a value and the model&apos;s didn&apos;t, hallucinated = the model&apos;s fill had a value the reference fill didn&apos;t. Add ground truth on the scenario page to score it.
             </p>
           )}
 
-          <p className="mt-2 text-xs text-zinc-500">Open a sample in <b>Per-sample comparison</b> below to see its form fill field by field.</p>
+          <p className="mt-2 text-xs text-zinc-500">
+            {!compare && data.byModel[0] && <>Filled by <b>{data.byModel[0].model}</b>. Pick another model above and fill again to compare. </>}
+            Instructions: skill <code>{data.skill}</code>. Graded by <b>{data.graderModel}</b> for every fill model.
+            Open a sample in <b>Per-sample comparison</b> below to see its form fill field by field{compare ? ", per fill model" : ""}.
+          </p>
         </>
       )}
     </Card>

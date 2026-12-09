@@ -1,17 +1,17 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { Button, Card, ErrorNote, PageHeader, cx, fmt, tdCls, thCls, useApi } from "@/components/ui";
 
 type LangStat = { code: string; label: string; samples: number; sampleSec: number; transcriptions: number; failed: number; audioSec: number; runs: number };
 type Board = { modelId: string; name: string; transcriptions: number; audioSec: number; wer: number | null; cer: number | null; cter: number | null; termCount: number };
-type FillRow = { name: string; modelId: string; transcripts: number; fields: number; accuracy: number | null; recall: number | null; correct: number; partial: number; incorrect: number; missed: number; hallucinated: number; correctEmpty: number };
+type FillRow = { fillModel: string; name: string; modelId: string; transcripts: number; fields: number; accuracy: number | null; recall: number | null; correct: number; partial: number; incorrect: number; missed: number; hallucinated: number; correctEmpty: number };
 type Stats = {
   totals: { runs: number; running: number; models: number; datasets: number; samples: number; sampleSec: number; transcriptions: number; failed: number; audioSec: number; formFills: number };
   languages: LangStat[];
   leaderboard: Record<string, Board[]>;
-  formFill: { form: string; lang: string; rows: FillRow[] }[];
+  formFill: { form: string; lang: string; fillModels?: string[]; rows: FillRow[] }[];
 };
 
 const METRICS = [
@@ -99,7 +99,7 @@ export default function Dashboard() {
       ) : (
         <div className="space-y-4">
           {fills.map((f) => (
-            <FormFillCard key={f.form} form={f.form} rows={f.rows} langName={langName} />
+            <FormFillCard key={f.form} form={f.form} fillModels={f.fillModels} rows={f.rows} langName={langName} />
           ))}
         </div>
       )}
@@ -158,10 +158,26 @@ function Leaderboard({ title, hint, rows, metric }: { title: string; hint: strin
   );
 }
 
-function FormFillCard({ form, rows, langName }: { form: string; rows: FillRow[]; langName: string }) {
-  const sorted = [...rows].sort((a, b) => (b.accuracy ?? -1) - (a.accuracy ?? -1));
+/** Accuracy over all of a fill model's fields, whatever the ASR model (field-weighted). */
+const overall = (rows: FillRow[]) => {
+  const fields = rows.reduce((a, r) => a + (r.accuracy != null ? r.fields : 0), 0);
+  return fields ? rows.reduce((a, r) => a + (r.accuracy ?? 0) * (r.accuracy != null ? r.fields : 0), 0) / fields : null;
+};
+
+function FormFillCard({ form, fillModels, rows, langName }: { form: string; fillModels?: string[]; rows: FillRow[]; langName: string }) {
+  // Older snapshots have no fill model per row: one unnamed group.
+  const names = fillModels?.length ? fillModels : [...new Set(rows.map((r) => r.fillModel ?? ""))];
+  const groups = names.map((fm) => {
+    const list = rows.filter((r) => (r.fillModel ?? "") === fm).sort((a, b) => (b.accuracy ?? -1) - (a.accuracy ?? -1));
+    return { fm, rows: list, overall: overall(list), transcripts: list.reduce((a, r) => a + r.transcripts, 0) };
+  });
+  const compare = groups.length > 1;
+  const best = compare ? Math.max(...groups.map((g) => g.overall ?? -1)) : null;
   return (
-    <Card title={`Form fill: ${form}`} actions={<span className="text-xs text-zinc-500">{langName}</span>}>
+    <Card
+      title={`Form fill: ${form}`}
+      actions={<span className="text-xs text-zinc-500">{compare ? `${groups.length} fill models · ` : groups[0]?.fm ? `filled by ${groups[0].fm} · ` : ""}{langName}</span>}
+    >
       <div className="-mx-4 overflow-x-auto px-4">
         <table className="w-full whitespace-nowrap text-sm">
           <thead>
@@ -177,8 +193,26 @@ function FormFillCard({ form, rows, langName }: { form: string; rows: FillRow[];
             </tr>
           </thead>
           <tbody className="divide-y divide-zinc-100 tabular-nums dark:divide-zinc-800">
-            {sorted.map((r, i) => (
-              <tr key={r.modelId}>
+            {groups.map((g) => (
+              <Fragment key={g.fm}>
+                {compare && (
+                  <tr className="border-t-2 border-zinc-300 bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900/60">
+                    <td colSpan={3} className={cx(tdCls, "text-xs")}>
+                      <span className="text-zinc-500">Fill model </span>
+                      <span className="font-mono font-semibold">{g.fm || "(unknown)"}</span>
+                      <span className="ml-2 text-zinc-400">{n(g.transcripts)} fills</span>
+                    </td>
+                    <td
+                      className={cx(tdCls, "text-right text-xs font-semibold", g.overall != null && g.overall === best && "text-emerald-600 dark:text-emerald-400")}
+                      title="This fill model's accuracy over all its fields, every ASR model together"
+                    >
+                      {fmt.pct(g.overall)} overall
+                    </td>
+                    <td colSpan={4} />
+                  </tr>
+                )}
+            {g.rows.map((r, i) => (
+              <tr key={`${g.fm}:${r.modelId}`}>
                 <td className={`${tdCls} text-zinc-400`}>{i + 1}</td>
                 <td className={cx(tdCls, "font-medium")}>{r.name}</td>
                 <td className={`${tdCls} text-right`}>{n(r.transcripts)}</td>
@@ -195,6 +229,8 @@ function FormFillCard({ form, rows, langName }: { form: string; rows: FillRow[];
                 <td className={`${tdCls} text-right`}>{n(r.missed)}</td>
                 <td className={cx(tdCls, "text-right", r.hallucinated > 0 && "text-fuchsia-600")}>{n(r.hallucinated)}</td>
               </tr>
+            ))}
+              </Fragment>
             ))}
           </tbody>
         </table>

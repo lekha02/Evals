@@ -130,7 +130,7 @@ type SamplePage = { total: number; rows: SampleRow[] };
 type SampleDetailData = {
   sample: { _id: string; name: string; reference: string; durationSec: number; findings: Finding[] };
   scenario: { _id: string; name: string; baseline: boolean } | null;
-  results: { modelId: string; modelName: string; result: Result | null; formFill: Fill | null; formFillError: string }[];
+  results: { modelId: string; modelName: string; result: Result | null; formFill: Fill | null; formFillError: string; fills?: Fill[]; fillErrors?: { model: string; error: string }[] }[];
 };
 
 const PAGE = 10;
@@ -502,6 +502,15 @@ function SampleDetail({ runId, sampleId, view }: { runId: string; sampleId: stri
   if (!data) return <p className="px-3 py-3 text-sm text-zinc-500">Loading transcripts…</p>;
   const { sample } = data;
   const hasFill = !!data.scenario || data.results.some((r) => r.formFill || r.formFillError);
+  // One column per transcript × fill model; the fill model is named only when more than one has run.
+  const fillModels = [...new Set(data.results.flatMap((r) => (r.fills ?? []).map((f) => f.model)))];
+  const fillSources = data.results.flatMap((r) => {
+    const fills = r.fills?.length ? r.fills : r.formFill ? [r.formFill] : [];
+    const label = (m: string) => (fillModels.length > 1 ? `${r.modelName} · ${m}` : r.modelName);
+    const errs = (r.fillErrors ?? []).filter((e) => !fills.some((f) => f.model.replace(/[.$]/g, "_") === e.model));
+    if (!fills.length && !errs.length) return [{ name: r.modelName, fill: null, error: r.formFillError }];
+    return [...fills.map((f) => ({ name: label(f.model), fill: f })), ...errs.map((e) => ({ name: label(e.model), fill: null, error: e.error }))];
+  });
   return (
     <div className="space-y-3 px-3 py-3 text-sm">
       <div className="flex flex-wrap items-start gap-3">
@@ -573,7 +582,7 @@ function SampleDetail({ runId, sampleId, view }: { runId: string; sampleId: stri
       {hasFill && (
         <div className="border-t border-zinc-200 pt-3 dark:border-zinc-800">
           <div className="mb-2 text-xs font-semibold uppercase text-zinc-400">Form fill</div>
-          <FormFillGrid sources={data.results.map((r) => ({ name: r.modelName, fill: r.formFill, error: r.formFillError }))} baseline={data.scenario?.baseline} scenario={data.scenario} />
+          <FormFillGrid sources={fillSources} baseline={data.scenario?.baseline} scenario={data.scenario} />
         </div>
       )}
     </div>

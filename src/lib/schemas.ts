@@ -113,6 +113,7 @@ const RunSchema = new Schema(
     formFillTotal: { type: Number, default: 0 },
     formFillFailed: { type: Number, default: 0 },
     formFillError: { type: String, default: "" },
+    formFillModel: { type: String, default: "" }, // fill model of the current/last form-fill pass
     total: { type: Number, default: 0 },
     done: { type: Number, default: 0 },
     failed: { type: Number, default: 0 },
@@ -151,6 +152,10 @@ const ResultSchema = new Schema(
     judgeError: { type: String, default: "" },
     formFill: { type: Schema.Types.Mixed, default: undefined }, // FormFillResult from src/lib/formfill.ts
     formFillError: { type: String, default: "" },
+    // Per fill model (keys: modelKey(model), e.g. gpt-6_2-sol): full fill, light counts for summaries, last error.
+    formFillBy: { type: Schema.Types.Mixed, default: undefined },
+    formFillLite: { type: Schema.Types.Mixed, default: undefined },
+    formFillErrorBy: { type: Schema.Types.Mixed, default: undefined },
     latencyMs: Number,
     timings: { type: Schema.Types.Mixed, default: undefined }, // per-phase ms, e.g. Augnito { decodeMs, uploadMs, processingMs, polls }
     durationSec: Number,

@@ -1,11 +1,11 @@
 import { Types } from "mongoose";
 import { assertId, handler, notFound } from "@/lib/api";
-import type { FormFillResult } from "@/lib/formfill";
+import { fillsOf, formFillModels, type FormFillResult } from "@/lib/formfill";
 import { AsrModel, Result, Run, Sample, Scenario } from "@/lib/schemas";
 
 /**
  * Everything about one sample in a run, loaded when the sample is opened: the reference and its clinical
- * terms, every model's transcript (with WER diff texts, judge and missed terms), and the form fill per model.
+ * terms, every model's transcript (with WER diff texts, judge and missed terms), and its form fills (one per fill model).
  */
 export const GET = handler(async (_req: Request, ctx: RouteContext<"/api/runs/[id]/samples/[sampleId]">) => {
   const { id: rawId, sampleId: rawSample } = await ctx.params;
@@ -27,8 +27,12 @@ export const GET = handler(async (_req: Request, ctx: RouteContext<"/api/runs/[i
     scenario: scenario ? { _id: scenario._id, name: scenario.name, baseline: (scenario.refFill as FormFillResult | undefined)?.groundTruth === "reference_fill" } : null,
     results: models.map((m) => {
       const r = byModel.get(String(m._id));
-      const { formFill, formFillError, ...rest } = r ?? ({} as Record<string, unknown>);
-      return { modelId: String(m._id), modelName: m.name, result: r ? rest : null, formFill: formFill ?? null, formFillError: formFillError ?? "" };
+      const { formFill, formFillError, formFillBy, formFillLite, formFillErrorBy, ...rest } = r ?? ({} as Record<string, unknown>);
+      void formFillLite;
+      const order = formFillModels();
+      const fills = Object.values(fillsOf({ formFill, formFillBy })).sort((a, b) => (order.indexOf(a.model) + 1 || 99) - (order.indexOf(b.model) + 1 || 99));
+      const errors = Object.entries((formFillErrorBy as Record<string, string> | undefined) ?? {}).filter(([, e]) => e).map(([model, error]) => ({ model, error }));
+      return { modelId: String(m._id), modelName: m.name, result: r ? rest : null, formFill: formFill ?? null, formFillError: formFillError ?? "", fills, fillErrors: errors };
     }),
   });
 });
