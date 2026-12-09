@@ -33,31 +33,39 @@ const rate = (num: number, den: number) => (den > 0 ? num / den : null);
 // A snapshot older than TTL_MS is still returned at once (the dashboard is never blocked on it) and recomputed
 // after the response, so the next visit sees fresh numbers. Only the very first visit ever waits.
 const TTL_MS = 30_000;
-const SNAPSHOT_ID = "dashboard";
+// Bump when the shape of the stats changes. Servers still on older code (another deployment, a teammate's
+// local server) share the same Mongo, and would otherwise overwrite the snapshot with their old shape.
+const STATS_VERSION = 2; // 2: form fill per fill model
+const SNAPSHOT_ID = `dashboard-v${STATS_VERSION}`;
 type Stats = Awaited<ReturnType<typeof computeStats>>;
-const g = globalThis as unknown as { __statsMem?: { at: number; data: Stats }; __statsRefresh?: Promise<Stats> };
+const g = globalThis as unknown as { __statsMem?: { v?: number; at: number; data: Stats }; __statsRefresh?: { v: number; promise: Promise<Stats> } };
 
 const snapshots = () => mongoose.connection.db!.collection<{ _id: string; at: Date; data: Stats }>("stats_cache");
 
 /** Recompute, save the snapshot, update memory. Concurrent callers share one computation. */
 function refresh(): Promise<Stats> {
-  g.__statsRefresh ??= (async () => {
-    try {
-      const data = await computeStats();
-      const at = new Date();
-      g.__statsMem = { at: at.getTime(), data };
-      await snapshots().updateOne({ _id: SNAPSHOT_ID }, { $set: { at, data } }, { upsert: true });
-      return data;
-    } finally {
-      g.__statsRefresh = undefined;
-    }
-  })();
-  return g.__statsRefresh;
+  // (A computation started by older code before a hot reload has the old shape: start a new one.)
+  if (g.__statsRefresh?.v !== STATS_VERSION) {
+    const run = { v: STATS_VERSION } as { v: number; promise: Promise<Stats> };
+    run.promise = (async () => {
+      try {
+        const data = await computeStats();
+        const at = new Date();
+        g.__statsMem = { v: STATS_VERSION, at: at.getTime(), data };
+        await snapshots().updateOne({ _id: SNAPSHOT_ID }, { $set: { at, data } }, { upsert: true });
+        return data;
+      } finally {
+        if (g.__statsRefresh === run) g.__statsRefresh = undefined;
+      }
+    })();
+    g.__statsRefresh = run;
+  }
+  return g.__statsRefresh.promise;
 }
 
 export const GET = handler(async () => {
   const mem = g.__statsMem;
-  if (mem && Date.now() - mem.at <= TTL_MS) return Response.json(mem.data);
+  if (mem?.v === STATS_VERSION && Date.now() - mem.at <= TTL_MS) return Response.json(mem.data);
 
   const snap = await snapshots().findOne({ _id: SNAPSHOT_ID });
   if (!snap) return Response.json(await refresh()); // first visit ever: nothing to show yet
@@ -65,7 +73,7 @@ export const GET = handler(async () => {
   if (Date.now() - snap.at.getTime() > TTL_MS) {
     after(() => refresh().catch((e) => console.error("stats refresh failed", e)));
   } else {
-    g.__statsMem = { at: snap.at.getTime(), data: snap.data };
+    g.__statsMem = { v: STATS_VERSION, at: snap.at.getTime(), data: snap.data };
   }
   return Response.json(snap.data);
 });
