@@ -7,7 +7,7 @@
  *               and the clinical terms spoken (→ CTER findings with char spans)
  *   3. validate evidence quotes must appear in the transcript, planned fields must be returned,
  *               clinical terms are located in the reference (char spans)
- *   4. tts      ElevenLabs voices each turn (Speaker 1, 2, … by order of appearance) → one 16 kHz WAV
+ *   4. tts      the chosen TTS provider (ElevenLabs, Fish Audio Drama 3, Azure AI Speech) voices each turn (Speaker 1, 2, … by order of appearance) → one 16 kHz WAV
  *   5. save     the WAV + reference transcript + findings become a Sample in the chosen dataset, so a
  *               normal run gives WER/CER/CTER/LLM judge, and the form fill (src/lib/formfill.ts) uses
  *               the ground truth stored on the Scenario.
@@ -21,7 +21,7 @@ import { chatJson, llmConfig, llmConfigError } from "./llm";
 import { pool } from "./pool";
 import { Dataset, FormTemplate, Sample, Scenario } from "./schemas";
 import { deleteObject, putObject } from "./storage";
-import { synthesizeConversation, toVoiceList, ttsConfigError, ttsDefaults, type Turn, type Voices } from "./tts";
+import { synthesizeConversation, toVoiceList, TTS_PROVIDERS, ttsDefaults, ttsLabel, type TtsProvider, type Turn, type Voices } from "./tts";
 
 export const CHALLENGES = {
   corrections: "the patient corrects at least two facts mid-conversation (e.g. 'three days… no, actually five days'); ground truth = the corrected value",
@@ -45,6 +45,7 @@ export type ScenarioParams = {
   challenges: Challenge[];
   voices: Voices;
   ttsModel: string;
+  ttsProvider?: TtsProvider; // missing on older scenarios = elevenlabs
   pauseMs: number;
   scope?: "all" | "scribe"; // which form fields are in the test: all fillable ones, or only scribe-eligible ones
   source?: "generated" | "provided"; // provided = the tester's own transcript, annotated by the LLM
@@ -323,7 +324,8 @@ const active: Set<string> = (g.__activeScenarios ??= new Set());
 export const isScenarioActive = (id: string) => active.has(id);
 
 export function scenarioConfigError() {
-  return llmConfigError(scenarioLlm(), "Scenario generation") ?? ttsConfigError();
+  // TTS keys are checked per provider when scenarios are created (and again when they are voiced).
+  return llmConfigError(scenarioLlm(), "Scenario generation");
 }
 
 /** Run (or resume) scenarios in the background, `concurrency` at a time. */
@@ -407,14 +409,18 @@ async function executeScenario(id: string) {
   const cur = (await Scenario.findById(id).lean())!;
 
   await Scenario.updateOne({ _id: id }, { status: "tts" });
+  const provider = params.ttsProvider ?? "elevenlabs";
+  const ttsDef = ttsDefaults(provider);
+  const ttsModel = params.ttsModel || ttsDef.model;
   const { wav, durationSec } = await synthesizeConversation(cur.turns as Turn[], {
-    voices: toVoiceList(params.voices).length ? toVoiceList(params.voices) : ttsDefaults().voices,
-    model: params.ttsModel || ttsDefaults().model,
+    provider,
+    voices: toVoiceList(params.voices).length ? toVoiceList(params.voices) : ttsDef.voices,
+    model: ttsModel,
     languageCode: params.language,
     pauseMs: params.pauseMs,
   });
 
-  await Scenario.updateOne({ _id: id }, { status: "saving", durationSec, ttsModel: params.ttsModel || ttsDefaults().model });
+  await Scenario.updateOne({ _id: id }, { status: "saving", durationSec, ttsModel: ttsLabel(provider, ttsModel) });
   const slug = (cur.name || "scenario").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 50) || "scenario";
   const filename = `${slug}-${String(id).slice(-6)}.wav`;
   const audioKey = await putObject(`datasets/${cur.datasetId}/${randomUUID()}-${filename}`, wav, "audio/wav");
@@ -460,7 +466,7 @@ export async function createScenarios(input: {
   if (!datasetId) {
     const d = await Dataset.create({
       name: input.datasetName?.trim() || `${form.name} scenarios — ${new Date().toISOString().slice(0, 10)}`,
-      description: `Generated conversations for the "${form.name}" form (ElevenLabs TTS).`,
+      description: `Generated conversations for the "${form.name}" form (${TTS_PROVIDERS[input.params.ttsProvider ?? "elevenlabs"]} TTS).`,
       language: input.params.language || "en",
     });
     datasetId = String(d._id);
@@ -529,7 +535,7 @@ export function toFixture(sc: {
       clinical_terms: sc.findings,
     },
     audio: { sample_id: sc.sampleId ? String(sc.sampleId) : null, format: "wav pcm_s16le 16000 Hz mono", duration_sec: sc.durationSec },
-    generation: { model: sc.generationModel, tts_model: sc.ttsModel, case: p.seed, setting: p.setting, coverage: p.coverage, scope: p.scope ?? "all", challenges: p.challenges, voices: p.voices },
+    generation: { model: sc.generationModel, tts_model: sc.ttsModel, tts_provider: p.ttsProvider ?? "elevenlabs", case: p.seed, setting: p.setting, coverage: p.coverage, scope: p.scope ?? "all", challenges: p.challenges, voices: p.voices },
     warnings: sc.warnings ?? [],
   };
 }

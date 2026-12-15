@@ -14,9 +14,31 @@ type Config = {
   formFillModel: string;
   ttsModel: string;
   voices: string[];
+  ttsProvider: TtsProviderId;
+  ttsProviders: { id: TtsProviderId; label: string; model: string; voices: string[]; error: string | null }[];
   challenges: { key: string; description: string }[];
   errors: string[];
 };
+type TtsProviderId = "elevenlabs" | "fish-openrouter" | "azure";
+
+/** Per-provider help for the model and voice fields. */
+const TTS_HELP: Record<TtsProviderId, { model?: string; voice: string; voiceLabel: string }> = {
+  elevenlabs: {
+    model: "ElevenLabs model: multilingual_v2 = best quality; turbo/flash = faster and cheaper.",
+    voiceLabel: "voice ID",
+    voice: "ElevenLabs voice IDs (from your voice library).",
+  },
+  "fish-openrouter": {
+    model: "OpenRouter model ID (fish-audio/drama-3).",
+    voiceLabel: "Fish voice ID",
+    voice: "Fish Audio voice model IDs (reference_id, from fish.audio). The defaults are public Drama 3 voices (Adrian, Delia, Sheila).",
+  },
+  azure: {
+    voiceLabel: "Azure voice",
+    voice: "Azure voice names, e.g. en-US-Ava:DragonHDLatestNeural, en-IN-NeerjaNeural, hi-IN-SwaraNeural. The locale prefix sets the SSML language.",
+  },
+};
+
 type ScenarioRow = {
   _id: string;
   name: string;
@@ -51,7 +73,7 @@ export default function ScenariosPage() {
     <>
       <PageHeader
         title="Scenarios"
-        sub={<>End-to-end test data: an LLM writes a clinical conversation from a form (consultation, ICU admission, nursing assessment, handover…) (ground truth: filled fields, unfilled fields, extra info, clinical terms), ElevenLabs voices it, and it lands in a dataset. Run any STT models on that dataset with <b>Form fill</b> on to score ASR → CTER → form filling.</>}
+        sub={<>End-to-end test data: an LLM writes a clinical conversation from a form (consultation, ICU admission, nursing assessment, handover…) (ground truth: filled fields, unfilled fields, extra info, clinical terms), a TTS provider (ElevenLabs, Fish Audio Drama 3 or Azure AI Speech) voices it, and it lands in a dataset. Run any STT models on that dataset with <b>Form fill</b> on to score ASR → CTER → form filling.</>}
       />
       <Generator onCreated={() => { setPoll(true); setPage(0); list.reload(); }} />
       <ErrorNote error={list.error} />
@@ -140,6 +162,7 @@ function Generator({ onCreated }: { onCreated: () => void }) {
   const [challenges, setChallenges] = useState<string[]>(["corrections", "negations", "numbers", "drug_names"]);
   const [voiceEdits, setVoices] = useState<Config["voices"] | null>(null);
   const [ttsEdit, setTtsModel] = useState<string | null>(null);
+  const [providerEdit, setProvider] = useState<TtsProviderId | null>(null);
   // Provided mode
   const [entries, setEntries] = useState<Entry[]>([]);
   const [paste, setPaste] = useState("");
@@ -152,8 +175,18 @@ function Generator({ onCreated }: { onCreated: () => void }) {
 
   // Defaults come from the server until the user edits them.
   const formTemplateId = formId || forms.data?.[0]?._id || "";
-  const voices = voiceEdits ?? config.data?.voices ?? null;
-  const ttsModel = ttsEdit ?? config.data?.ttsModel ?? "";
+  const ttsProvider: TtsProviderId = providerEdit ?? config.data?.ttsProvider ?? "elevenlabs";
+  const providerCfg = config.data?.ttsProviders?.find((p) => p.id === ttsProvider);
+  const ttsName = providerCfg?.label ?? "ElevenLabs";
+  const help = TTS_HELP[ttsProvider];
+  const voices = voiceEdits ?? providerCfg?.voices ?? config.data?.voices ?? null;
+  const ttsModel = ttsEdit ?? providerCfg?.model ?? config.data?.ttsModel ?? "";
+  const pickProvider = (p: TtsProviderId) => {
+    // Voice IDs and models don't carry over between providers: start from the new provider's defaults.
+    setProvider(p);
+    setVoices(null);
+    setTtsModel(null);
+  };
 
   const form = forms.data?.find((f) => f._id === formTemplateId);
   const scribeCount = form?.fields.filter((f) => f.scribeEligible).length ?? 0;
@@ -241,7 +274,7 @@ function Generator({ onCreated }: { onCreated: () => void }) {
     setBusy(true);
     setError(null);
     try {
-      const common = { formTemplateId, datasetId: datasetId || undefined, datasetName, scope, language, voices: voices?.filter(Boolean), ttsModel };
+      const common = { formTemplateId, datasetId: datasetId || undefined, datasetName, scope, language, ttsProvider, voices: voices?.filter(Boolean), ttsModel };
       const body =
         mode === "generate"
           ? { ...common, count, targetMinutes, coverage: coverage / 100, extrasCount, setting, notes, challenges }
@@ -273,15 +306,15 @@ function Generator({ onCreated }: { onCreated: () => void }) {
 
   return (
     <Card title="Create scenarios" className="mb-6" actions={<div className="flex gap-1">{tab("generate", "Generate with LLM")}{tab("provided", "Use my transcripts")}</div>}>
-      {config.data?.errors.map((e) => <div key={e} className="mb-3"><ErrorNote error={e} /></div>)}
+      {[...(config.data?.errors ?? []), ...(providerCfg?.error ? [providerCfg.error] : [])].map((e) => <div key={e} className="mb-3"><ErrorNote error={e} /></div>)}
       {forms.data && !forms.data.length ? (
         <p className="text-sm text-zinc-500">No forms yet. <Link className="text-indigo-600 underline" href="/forms">Import or create one (or add the example form)</Link> first.</p>
       ) : (
         <div className="space-y-4">
           <p className="text-xs text-zinc-500">
             {mode === "generate"
-              ? "The LLM invents each conversation and its ground truth from the form, then ElevenLabs voices it."
-              : "Your transcripts are used as they are: ElevenLabs voices each one and it becomes a dataset sample (reference = your transcript). No form filling happens here; that's done in runs."}
+              ? `The LLM invents each conversation and its ground truth from the form, then ${ttsName} voices it.`
+              : `Your transcripts are used as they are: ${ttsName} voices each one and it becomes a dataset sample (reference = your transcript). No form filling happens here; that's done in runs.`}
           </p>
           <div className="grid gap-3 md:grid-cols-3">
             <Field label="Form" hint="The form to autofill. Import yours on the Forms page.">
@@ -417,7 +450,12 @@ function Generator({ onCreated }: { onCreated: () => void }) {
               <Field label="Setting" hint="Where the conversation happens. Leave empty to infer it (and who speaks) from the form."><Input value={setting} onChange={(e) => setSetting(e.target.value)} placeholder="e.g. Medical ICU at a tertiary hospital in India" /></Field>
             )}
             <Field label="Language code" hint="Language of the conversation and the voices (en, hi…)."><Input value={language} onChange={(e) => setLanguage(e.target.value)} /></Field>
-            <Field label="TTS model" hint="ElevenLabs model: multilingual_v2 = best quality; turbo/flash = faster and cheaper."><Input value={ttsModel} onChange={(e) => setTtsModel(e.target.value)} /></Field>
+            <Field label="Text-to-speech" hint="Who voices the conversation. Keys go in .env.">
+              <Select value={ttsProvider} onChange={(e) => pickProvider(e.target.value as TtsProviderId)}>
+                {(config.data?.ttsProviders ?? []).map((p) => <option key={p.id} value={p.id}>{p.label}{p.error ? " (no key)" : ""}</option>)}
+              </Select>
+            </Field>
+            {help.model && <Field label="TTS model" hint={help.model}><Input value={ttsModel} onChange={(e) => setTtsModel(e.target.value)} /></Field>}
           </div>
 
           {mode === "generate" && (
@@ -442,7 +480,7 @@ function Generator({ onCreated }: { onCreated: () => void }) {
             <div>
               <div className="grid gap-3 md:grid-cols-4">
                 {voices.map((v, i) => (
-                  <Field key={i} label={`Speaker ${i + 1} voice ID`}>
+                  <Field key={i} label={`Speaker ${i + 1} ${help.voiceLabel}`}>
                     <div className="flex gap-1">
                       <Input value={v} onChange={(e) => setVoices(voices.map((x, j) => (j === i ? e.target.value.trim() : x)))} className="font-mono text-xs" />
                       {voices.length > 1 && (
@@ -454,7 +492,7 @@ function Generator({ onCreated }: { onCreated: () => void }) {
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-zinc-500">
                 <span>
-                  ElevenLabs voice IDs (from your voice library). Speaker 1 is whoever talks first in the conversation, Speaker 2 the next new person, and so on.
+                  {help.voice} Speaker 1 is whoever talks first in the conversation, Speaker 2 the next new person, and so on.
                   {mode === "generate" ? " Generated conversations have at most this many people." : " With more people than voices, voices are reused in turn."}
                 </span>
                 {voices.length < 8 && <Button variant="ghost" onClick={() => setVoices([...voices, ""])}>+ Add speaker</Button>}
@@ -464,15 +502,15 @@ function Generator({ onCreated }: { onCreated: () => void }) {
           <ErrorNote error={error} />
           <div className="flex items-center gap-3">
             {mode === "generate" ? (
-              <Button onClick={generate} disabled={busy || !formTemplateId || !!config.data?.errors.length}>{busy ? "Starting…" : `Generate ${count} scenario${count === 1 ? "" : "s"}`}</Button>
+              <Button onClick={generate} disabled={busy || !formTemplateId || !!config.data?.errors.length || !!providerCfg?.error}>{busy ? "Starting…" : `Generate ${count} scenario${count === 1 ? "" : "s"}`}</Button>
             ) : (
-              <Button onClick={generate} disabled={busy || !formTemplateId || !all.length || !!pasted?.error || !!config.data?.errors.length}>
+              <Button onClick={generate} disabled={busy || !formTemplateId || !all.length || !!pasted?.error || !!config.data?.errors.length || !!providerCfg?.error}>
                 {busy ? "Starting…" : `${annotate ? "Annotate & voice" : "Create audio for"} ${all.length || ""} transcript${all.length === 1 ? "" : "s"}`}
               </Button>
             )}
             {config.data && (
               <span className="text-xs text-zinc-500">
-                {mode === "generate" ? `Conversation writer: ${config.data.generationModel} (SCENARIO_MODEL) · then ElevenLabs TTS` : annotate ? `Annotator: ${config.data.generationModel} (SCENARIO_MODEL) · then ElevenLabs TTS` : "ElevenLabs TTS only"} · 2 at a time in the background
+                {mode === "generate" ? `Conversation writer: ${config.data.generationModel} (SCENARIO_MODEL) · then ${ttsName} TTS` : annotate ? `Annotator: ${config.data.generationModel} (SCENARIO_MODEL) · then ${ttsName} TTS` : `${ttsName} TTS only`} · 2 at a time in the background
               </span>
             )}
           </div>

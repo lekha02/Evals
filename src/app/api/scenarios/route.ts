@@ -4,7 +4,7 @@ import { CHALLENGES, createScenarios, isScenarioActive, scenarioConfigError, toF
 import { Scenario } from "@/lib/schemas";
 import { cleanFindings, type Finding } from "@/lib/findings";
 import { parseTranscript, type Turn } from "@/lib/transcript";
-import { toVoiceList, ttsDefaults } from "@/lib/tts";
+import { isTtsProvider, toVoiceList, ttsConfigError, ttsDefaults } from "@/lib/tts";
 
 /**
  * ?dataset=<id> filters; ?format=fixtures downloads completed scenarios as JSONL test fixtures.
@@ -81,14 +81,17 @@ const clamp = (v: unknown, lo: number, hi: number, d: number) => {
  * Generate scenarios in the background.
  * body: { formTemplateId, datasetId? | datasetName?, count, targetMinutes, coverage (0–1), extrasCount,
  *         mode?: "generate" | "provided", transcripts?: [{ name?, text | turns, values?: { fieldId: value } }],
- *         setting, language, notes, challenges[], scope ("all" | "scribe"), voices?: [Speaker 1 voice ID, Speaker 2 voice ID, …], ttsModel?, pauseMs?, seeds?: string[] }
+ *         setting, language, notes, challenges[], scope ("all" | "scribe"), ttsProvider? ("elevenlabs" | "fish-openrouter" | "azure"),
+ *         voices?: [Speaker 1 voice ID, Speaker 2 voice ID, …], ttsModel?, pauseMs?, seeds?: string[] }
  */
 export const POST = handler(async (req: Request) => {
   const cfgErr = scenarioConfigError();
   if (cfgErr) throw new HttpError(400, cfgErr);
   const b = await req.json();
   if (!b.formTemplateId) throw new HttpError(400, "formTemplateId is required");
-  const d = ttsDefaults();
+  const d = ttsDefaults(isTtsProvider(b.ttsProvider) ? b.ttsProvider : undefined);
+  const ttsErr = ttsConfigError(d.provider);
+  if (ttsErr) throw new HttpError(400, ttsErr);
   const params: ScenarioParams = {
     targetMinutes: clamp(b.targetMinutes, 1, 15, 7),
     coverage: clamp(b.coverage, 0, 1, 0.7),
@@ -98,7 +101,8 @@ export const POST = handler(async (req: Request) => {
     notes: String(b.notes ?? "").slice(0, 4000),
     challenges: (Array.isArray(b.challenges) ? b.challenges : []).filter((c: string): c is Challenge => c in CHALLENGES),
     voices: toVoiceList(b.voices).length ? toVoiceList(b.voices) : d.voices,
-    ttsModel: String(b.ttsModel || d.model).slice(0, 100),
+    ttsProvider: d.provider,
+    ttsModel: String(d.provider === "azure" ? "" : b.ttsModel || d.model).slice(0, 100),
     pauseMs: clamp(b.pauseMs, 0, 3000, 350),
     scope: b.scope === "scribe" ? "scribe" : "all",
     annotate: !!b.annotate,

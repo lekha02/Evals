@@ -1,4 +1,5 @@
 import { assertId, handler, HttpError, notFound } from "@/lib/api";
+import { isTtsProvider, ttsConfigError } from "@/lib/tts";
 import { deleteSample, isScenarioActive, scenarioConfigError, setScenarioValues, startScenarios, toFixture } from "@/lib/scenarios";
 import { Sample, Scenario } from "@/lib/schemas";
 
@@ -32,6 +33,11 @@ export const POST = handler(async (req: Request, ctx: Ctx) => {
   if (isScenarioActive(id)) throw new HttpError(409, "This scenario is still being generated");
   const cfgErr = scenarioConfigError();
   if (cfgErr) throw new HttpError(400, cfgErr);
+  if (action !== "reannotate") {
+    const p = s.params as { ttsProvider?: unknown; linked?: boolean } | undefined;
+    const ttsErr = p?.linked ? null : ttsConfigError(isTtsProvider(p?.ttsProvider) ? p.ttsProvider : "elevenlabs");
+    if (ttsErr) throw new HttpError(400, ttsErr);
+  }
   if (action === "reannotate" || (action === "regenerate" && (s.params as { source?: string })?.source === "provided")) {
     const own = (s.params as { ownFindings?: boolean; linked?: boolean })?.ownFindings || (s.params as { linked?: boolean })?.linked;
     await Scenario.updateOne({ _id: id }, { status: "queued", error: "", warnings: [], expected: [], extras: [], ...(own ? {} : { findings: [] }), "params.annotate": true, $unset: { refFill: 1 } });
