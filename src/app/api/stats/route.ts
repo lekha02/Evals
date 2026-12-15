@@ -2,10 +2,11 @@ import mongoose from "mongoose";
 import { after } from "next/server";
 import { handler } from "@/lib/api";
 import { COUNTS_PROJECTION, HAS_FILL, litesOf, sortFillModels, summaryFromCounts, type Lite } from "@/lib/formfill";
+import { elevenLabsSttPerMinute, llmCost, llmPrices } from "@/lib/pricing";
 import { AsrModel, Dataset, FormTemplate, Result, Run, Sample, Scenario } from "@/lib/schemas";
 
-const LANG_LABEL: Record<string, string> = { en: "English", hi: "Hindi", te: "Telugu" };
-const LANG_ORDER = ["en", "hi", "te"];
+const LANG_LABEL: Record<string, string> = { en: "English", hi: "Hindi", te: "Telugu", bn: "Bengali", ta: "Tamil" };
+const LANG_ORDER = ["en", "hi", "te", "bn", "ta"];
 const langLabel = (c: string) => LANG_LABEL[c] ?? c.toUpperCase();
 const langSort = (a: string, b: string) => {
   const i = LANG_ORDER.indexOf(a), j = LANG_ORDER.indexOf(b);
@@ -25,6 +26,8 @@ const rate = (num: number, den: number) => (den > 0 ? num / den : null);
  *                (a dataset can mix languages), else its dataset's.
  *   leaderboard  per language (+ "all"): corpus WER / CER / CTER per ASR model over all its results
  *   formFill     per form template × language (+ "all"): form-fill metrics per fill model × ASR model
+ *   cost         per language (+ "all"): estimated USD per audio minute, ElevenLabs STT + each fill model, from the
+ *                tokens the fills actually used (src/lib/pricing.ts for the prices)
  */
 // Stats scan every result (several seconds), so the finished numbers are kept in two places:
 //   - this instance's memory, for TTL_MS;
@@ -35,7 +38,7 @@ const rate = (num: number, den: number) => (den > 0 ? num / den : null);
 const TTL_MS = 30_000;
 // Bump when the shape of the stats changes. Servers still on older code (another deployment, a teammate's
 // local server) share the same Mongo, and would otherwise overwrite the snapshot with their old shape.
-const STATS_VERSION = 2; // 2: form fill per fill model
+const STATS_VERSION = 3; // 2: form fill per fill model; 3: cost per audio minute
 const SNAPSHOT_ID = `dashboard-v${STATS_VERSION}`;
 type Stats = Awaited<ReturnType<typeof computeStats>>;
 const g = globalThis as unknown as { __statsMem?: { v?: number; at: number; data: Stats }; __statsRefresh?: { v: number; promise: Promise<Stats> } };
@@ -131,6 +134,7 @@ async function computeStats() {
   );
   const sampleLang = new Map<string, string>();
   const sampleForm = new Map<string, string>();
+  const sampleSec = new Map(allSamples.map((s) => [String(s._id), s.durationSec ?? 0]));
   const samplesByLang = new Map<string, { samples: number; sec: number }>(); // distinct audio clips in the datasets
   for (const s of allSamples) {
     const sc = s.scenarioId ? scLang.get(String(s.scenarioId)) : undefined;
@@ -199,6 +203,9 @@ async function computeStats() {
   // under each, so the models are compared on their own fills.
   const buckets = new Map<string, { form: string; lang: string; fillModel: string; model: string; list: Lite[] }>();
   let formFills = 0;
+  // Cost: per language (+ "all") × fill model, the tokens and audio of the fills that recorded their usage.
+  type CostSums = { fills: number; allAudioSec: number; measured: number; estimated: number; audioSec: number; input: number; cachedInput: number; output: number };
+  const costBy = new Map<string, Map<string, CostSums>>();
   for (const r of fills) {
     const lang = sampleLang.get(String(r.sampleId));
     const formId = sampleForm.get(String(r.sampleId));
@@ -206,6 +213,23 @@ async function computeStats() {
     const form = formName.get(formId) ?? "(deleted form)";
     for (const lite of litesOf(r)) {
       formFills++;
+      for (const l of [lang, "all"]) {
+        const m = costBy.get(l) ?? new Map<string, CostSums>();
+        costBy.set(l, m);
+        const c = m.get(lite.model) ?? { fills: 0, allAudioSec: 0, measured: 0, estimated: 0, audioSec: 0, input: 0, cachedInput: 0, output: 0 };
+        m.set(lite.model, c);
+        c.fills++;
+        const sec = sampleSec.get(String(r.sampleId)) ?? 0;
+        c.allAudioSec += sec;
+        if (lite.usage && sec > 0) {
+          c.measured++; // fills with usage: measured, or estimated (backfilled)
+          if (lite.usage.estimated) c.estimated++;
+          c.audioSec += sec;
+          c.input += lite.usage.input;
+          c.cachedInput += lite.usage.cachedInput ?? 0;
+          c.output += lite.usage.output;
+        }
+      }
       for (const l of [lang, "all"]) {
         const key = `${form}\u0000${l}\u0000${lite.model}\u0000${r.modelId}`;
         const b = buckets.get(key) ?? { form, lang: l, fillModel: lite.model, model: String(r.modelId), list: [] };
@@ -224,6 +248,37 @@ async function computeStats() {
   for (const grp of formFill) grp.fillModels = sortFillModels([...new Set(grp.rows.map((r) => r.fillModel))]);
   formFill.sort((a, b) => a.form.localeCompare(b.form));
 
+  const prices = llmPrices();
+  const sttPerMin = elevenLabsSttPerMinute();
+  const cost = Object.fromEntries(
+    [...costBy.entries()].map(([lang, m]) => [
+      lang,
+      sortFillModels([...m.keys()]).map((fillModel) => {
+        const c = m.get(fillModel)!;
+        const min = c.audioSec / 60;
+        const price = prices[fillModel] ?? null;
+        const llm = price && c.measured ? llmCost({ input: c.input, cachedInput: c.cachedInput, output: c.output }, price) : null; // USD for all measured fills
+        const llmPerMin = llm != null && min > 0 ? llm / min : null;
+        return {
+          fillModel,
+          fills: c.fills,
+          measured: c.measured,
+          estimated: c.estimated,
+          allAudioSec: c.allAudioSec,
+          // every fill's audio at the per-minute rate (fills without usage are assumed to cost the same per minute)
+          totalCost: llmPerMin != null ? (llmPerMin + sttPerMin) * (c.allAudioSec / 60) : null,
+          audioSec: c.audioSec,
+          tokensPerMin: min > 0 ? { input: c.input / min, cachedInput: c.cachedInput / min, output: c.output / min } : null,
+          price,
+          llmPerMin,
+          sttPerMin,
+          totalPerMin: llmPerMin != null ? llmPerMin + sttPerMin : null,
+          llmPerFill: llm != null ? llm / c.measured : null,
+        };
+      }),
+    ])
+  );
+
   const total = [...byLang.values()].reduce((a, s) => (add(a, s), a), zero());
   return {
     totals: {
@@ -241,5 +296,7 @@ async function computeStats() {
     languages,
     leaderboard,
     formFill,
+    cost,
+    sttPerMin,
   };
 }

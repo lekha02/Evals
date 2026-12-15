@@ -119,7 +119,9 @@ export function ttsConfigError() {
 
 
 async function speak(text: string, voiceId: string, model: string, previous: string, next: string, languageCode?: string): Promise<Buffer> {
-  const body: Record<string, unknown> = { text, model_id: model, previous_text: previous || undefined, next_text: next || undefined };
+  const body: Record<string, unknown> = { text, model_id: model };
+  // eleven_v3 rejects previous_text / next_text (unsupported_model); the other models use them for smoother turns.
+  if (!/v3/.test(model)) Object.assign(body, { previous_text: previous || undefined, next_text: next || undefined });
   if (languageCode && /turbo|flash/.test(model)) body.language_code = languageCode; // only these models accept it
   let lastErr: unknown;
   for (let attempt = 0; attempt < 5; attempt++) {

@@ -7,11 +7,28 @@ import { Button, Card, ErrorNote, PageHeader, cx, fmt, tdCls, thCls, useApi } fr
 type LangStat = { code: string; label: string; samples: number; sampleSec: number; transcriptions: number; failed: number; audioSec: number; runs: number };
 type Board = { modelId: string; name: string; transcriptions: number; audioSec: number; wer: number | null; cer: number | null; cter: number | null; termCount: number };
 type FillRow = { fillModel: string; name: string; modelId: string; transcripts: number; fields: number; accuracy: number | null; recall: number | null; correct: number; partial: number; incorrect: number; missed: number; hallucinated: number; correctEmpty: number };
+type CostRow = {
+  fillModel: string;
+  fills: number;
+  measured: number;
+  estimated?: number;
+  audioSec: number;
+  allAudioSec?: number;
+  totalCost?: number | null;
+  tokensPerMin: { input: number; cachedInput: number; output: number } | null;
+  price: { input: number; cachedInput: number; output: number } | null;
+  llmPerMin: number | null;
+  sttPerMin: number;
+  totalPerMin: number | null;
+  llmPerFill: number | null;
+};
 type Stats = {
   totals: { runs: number; running: number; models: number; datasets: number; samples: number; sampleSec: number; transcriptions: number; failed: number; audioSec: number; formFills: number };
   languages: LangStat[];
   leaderboard: Record<string, Board[]>;
   formFill: { form: string; lang: string; fillModels?: string[]; rows: FillRow[] }[];
+  cost?: Record<string, CostRow[]>;
+  sttPerMin?: number;
 };
 
 const METRICS = [
@@ -90,6 +107,13 @@ export default function Dashboard() {
           <Leaderboard key={m.key} title={m.title} hint={m.hint} rows={board} metric={m.key} />
         ))}
       </div>
+
+      {/* ── cost per audio minute ── */}
+      {data?.sttPerMin != null && (
+        <div className="mb-6">
+          <CostCard rows={data.cost?.[lang] ?? []} sttPerMin={data.sttPerMin} langName={langName} />
+        </div>
+      )}
 
       {/* ── form fill per form ── */}
       {!data ? null : !fills.length ? (
@@ -235,6 +259,76 @@ function FormFillCard({ form, fillModels, rows, langName }: { form: string; fill
           </tbody>
         </table>
       </div>
+    </Card>
+  );
+}
+
+const usd = (v: number | null | undefined, d = 4) => (v == null ? "—" : `$${v.toFixed(d)}`);
+
+/** Estimated cost of one audio minute through the pipeline: ElevenLabs transcription + each fill model. */
+function CostCard({ rows, sttPerMin, langName }: { rows: CostRow[]; sttPerMin: number; langName: string }) {
+  const cheapest = Math.min(...rows.map((r) => r.totalPerMin ?? Infinity));
+  return (
+    <Card title="Cost per audio minute: ElevenLabs + form fill" actions={<span className="text-xs text-zinc-500">{langName}</span>}>
+      {!rows.length ? (
+        <p className="text-sm text-zinc-500">No form fills for {langName} yet.</p>
+      ) : (
+        <div className="-mx-4 overflow-x-auto px-4">
+          <table className="w-full whitespace-nowrap text-sm">
+            <thead>
+              <tr>
+                <th className={thCls}>Fill model</th>
+                <th className={`${thCls} text-right`} title="Audio minutes of every transcript this model filled (one per ASR model × sample)">Audio min</th>
+                <th className={`${thCls} text-right`} title="ElevenLabs Scribe batch transcription (ELEVENLABS_STT_USD_PER_HOUR ÷ 60)">ElevenLabs / min</th>
+                <th className={`${thCls} text-right`} title="Fill model cost ÷ audio minutes, from the tokens the fills actually used (fill call only, not grading)">Fill / min</th>
+                <th className={`${thCls} text-right`} title="ElevenLabs + fill model">Total / min ↓</th>
+                <th className={`${thCls} text-right`}>Total / hour</th>
+                <th className={`${thCls} text-right`} title="Fill model cost of one transcript">Fill / transcript</th>
+                <th className={`${thCls} text-right`} title="Total / min × audio minutes: what these fills cost end to end (ElevenLabs + fill model)">Total cost</th>
+                <th className={`${thCls} text-right`} title="Tokens per audio minute: input (of which cached) · output incl. reasoning">Tokens / min in · out</th>
+                <th className={`${thCls} text-right`} title="USD per 1M tokens: input / cached input / output (LLM_PRICES)">Price / 1M</th>
+                <th className={`${thCls} text-right`} title="Fills with token usage ÷ all fills. est. = backfilled for fills made before usage was recorded: tokens counted from the prompt and the saved fill, scaled by real calibration calls (covers reasoning tokens).">Basis</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-zinc-100 tabular-nums dark:divide-zinc-800">
+              {rows.map((r) => (
+                <tr key={r.fillModel}>
+                  <td className={cx(tdCls, "font-mono font-medium")}>{r.fillModel}</td>
+                  <td className={`${tdCls} text-right`}>{r.allAudioSec != null ? n(Math.round(r.allAudioSec / 60)) : "—"}</td>
+                  <td className={`${tdCls} text-right`}>{usd(r.sttPerMin)}</td>
+                  <td className={`${tdCls} text-right`}>{usd(r.llmPerMin)}</td>
+                  <td className={cx(tdCls, "text-right font-semibold", r.totalPerMin != null && r.totalPerMin === cheapest && "text-emerald-600 dark:text-emerald-400")}>{usd(r.totalPerMin)}</td>
+                  <td className={`${tdCls} text-right`}>{usd(r.totalPerMin != null ? r.totalPerMin * 60 : null, 2)}</td>
+                  <td className={`${tdCls} text-right`}>{usd(r.llmPerFill)}</td>
+                  <td className={`${tdCls} text-right`}>{usd(r.totalCost, 2)}</td>
+                  <td className={`${tdCls} text-right`}>
+                    {r.tokensPerMin ? (
+                      <>
+                        {n(Math.round(r.tokensPerMin.input))}
+                        {r.tokensPerMin.cachedInput > 0 && <span className="text-zinc-400"> ({n(Math.round(r.tokensPerMin.cachedInput))})</span>} · {n(Math.round(r.tokensPerMin.output))}
+                      </>
+                    ) : (
+                      "—"
+                    )}
+                  </td>
+                  <td className={cx(tdCls, "text-right text-xs", !r.price && "text-amber-600")}>
+                    {r.price ? `$${r.price.input} / $${r.price.cachedInput} / $${r.price.output}` : "no price: set LLM_PRICES"}
+                  </td>
+                  <td className={cx(tdCls, "text-right text-xs", r.measured < r.fills && "text-zinc-500")}>
+                    {n(r.measured)} / {n(r.fills)}
+                    {!!r.estimated && <span className="text-amber-600"> · {r.estimated === r.measured ? "all" : n(r.estimated)} est.</span>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <p className="mt-3 text-xs text-zinc-400">
+        ElevenLabs Scribe at {usd(sttPerMin * 60, 2)}/hour + the fill model&apos;s list price × the tokens it actually used per audio minute. Grading is
+        excluded (eval only). Older fills (est.) are estimated: their tokens are counted from the prompt and the saved fill, then scaled by real
+        calibration fills.
+      </p>
     </Card>
   );
 }

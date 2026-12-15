@@ -20,6 +20,9 @@ export function llmConfig(prefix: string, defaultModel: string): LlmConfig {
   };
 }
 
+/** Tokens one call used. `output` includes reasoning tokens; `cachedInput` is the part of `input` served from the prompt cache. */
+export type Usage = { input: number; cachedInput: number; output: number; estimated?: boolean }; // estimated: backfilled from token counts of the prompt and saved fill, calibrated on real calls (fills made before usage was recorded)
+
 export function llmConfigError(cfg: LlmConfig, what: string) {
   return cfg.key ? null : `${what} needs an OpenAI key: set OPENAI_API_KEY in .env and restart the server.`;
 }
@@ -27,7 +30,7 @@ export function llmConfigError(cfg: LlmConfig, what: string) {
 /** One chat completion whose reply must match `schema` (strict). Retries 429/5xx/network errors. */
 export async function chatJson<T>(
   cfg: LlmConfig,
-  opts: { system: string; user: string; schemaName: string; schema: object; temperature?: number; reasoningEffort?: string; timeoutMs?: number }
+  opts: { system: string; user: string; schemaName: string; schema: object; temperature?: number; reasoningEffort?: string; timeoutMs?: number; onUsage?: (u: Usage) => void }
 ): Promise<T> {
   const body: Record<string, unknown> = {
     model: cfg.model,
@@ -73,7 +76,11 @@ export async function chatJson<T>(
         }
         throw err;
       }
-      const choice = JSON.parse(text).choices?.[0];
+      const json = JSON.parse(text);
+      const u = json.usage;
+      if (u && opts.onUsage)
+        opts.onUsage({ input: u.prompt_tokens ?? 0, cachedInput: u.prompt_tokens_details?.cached_tokens ?? 0, output: u.completion_tokens ?? 0 });
+      const choice = json.choices?.[0];
       if (choice?.message?.refusal) throw new Error(`Model refused: ${choice.message.refusal}`);
       if (choice?.finish_reason === "length") throw new Error("Model output was cut off (max tokens reached).");
       return JSON.parse(choice?.message?.content ?? "") as T;

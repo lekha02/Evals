@@ -26,7 +26,7 @@
  */
 import { Types } from "mongoose";
 import { conformValue, fieldInstruction, isListType, type FieldValue, type FormField } from "./forms";
-import { chatJson, llmConfig, llmConfigError } from "./llm";
+import { chatJson, llmConfig, llmConfigError, type Usage } from "./llm";
 import { pool } from "./pool";
 import { loadSkill } from "./skills";
 import type { ExpectedField, ExtraInfo } from "./scenarios";
@@ -66,6 +66,7 @@ export type FormFillResult = {
   // "scenario" = graded against the scenario's ground truth; "reference_fill" = the scenario has no ground
   // truth, so this was graded against the form fill of the reference transcript.
   groundTruth?: "scenario" | "reference_fill";
+  usage?: Usage; // tokens the fill call used (not the grading), for the cost estimate; absent on fills made before it was recorded
 };
 
 const DEFAULT_MODELS = ["gpt-5.4", "gpt-6.1-terra", "gpt-6.2-sol"];
@@ -128,11 +129,13 @@ type Extracted = {
   model: string;
   values: Map<string, { value: FieldValue; evidence: string }>;
   otherInfo: ExtraInfo[];
+  usage?: Usage;
 };
 
 /** Fill the form from a transcript with the clinical-form-fill skill. Exported so it can be reused outside runs (e.g. a CLI). */
 export async function extractForm(fields: FormField[], transcript: string, model?: string): Promise<Extracted> {
   const cfg = formFillLlm(model);
+  let usage: Usage | undefined;
   const out = await chatJson<{ fields: { key: string; values: string[]; evidence: string }[]; other_information: ExtraInfo[] }>(cfg, {
     system: loadSkill(FORM_FILL_SKILL).instructions,
     user: `FORM FIELDS:\n${fields.map((f) => `- ${fieldInstruction(f, fields)}`).join("\n")}\n\nTRANSCRIPT:\n${transcript}`,
@@ -140,6 +143,7 @@ export async function extractForm(fields: FormField[], transcript: string, model
     schema: extractSchema(fields.map((f) => f.key)),
     temperature: 0,
     reasoningEffort: REASONING_EFFORT(),
+    onUsage: (u) => (usage = u),
   });
   const values: Extracted["values"] = new Map();
   for (const f of fields) {
@@ -148,7 +152,7 @@ export async function extractForm(fields: FormField[], transcript: string, model
     const raw: FieldValue = !vals.length ? null : isListType(f.type) ? vals : vals.join("; ");
     values.set(f.key, { value: conformValue(f, raw, []), evidence: got?.evidence ?? "" });
   }
-  return { model: cfg.model, values, otherInfo: out.other_information ?? [] };
+  return { model: cfg.model, values, otherInfo: out.other_information ?? [], usage };
 }
 
 // ── 2. grading ──────────────────────────────────────────────────────────────
@@ -328,7 +332,7 @@ export async function gradeForm(
     o.score = v.verdict === "correct" ? 1 : v.verdict === "partial" ? 0.5 : 0;
     o.note = v.note;
   }
-  return summarize(ex.model, outcomes, ex.otherInfo, extrasOut);
+  return { ...summarize(ex.model, outcomes, ex.otherInfo, extrasOut), ...(ex.usage ? { usage: ex.usage } : {}) };
 }
 
 const GRADING = "(grading…)";
@@ -413,7 +417,7 @@ export function fillsOf(r: { formFill?: unknown; formFillBy?: unknown }): Record
   return by;
 }
 /** The light part of a fill that summaryFromCounts reads, stored per model in formFillLite. */
-const lite = (ff: FormFillResult) => ({ model: ff.model, counts: ff.counts, extras: (ff.extras ?? []).map((x) => ({ captured: x.captured })) });
+const lite = (ff: FormFillResult) => ({ model: ff.model, counts: ff.counts, extras: (ff.extras ?? []).map((x) => ({ captured: x.captured })), ...(ff.usage ? { usage: ff.usage } : {}) });
 
 type ScenarioLean = { _id: Types.ObjectId; form: { fields: FormField[] }; expected: ExpectedField[]; extras: ExtraInfo[]; reference: string; refFill?: FormFillResult };
 
@@ -555,10 +559,10 @@ export function aggregate(name: string, modelId: string, list: FormFillResult[])
 
 /** What summaryFromCounts reads from a stored FormFillResult: project only these for a fast query. */
 /** What litesOf needs: every fill model's light counts, plus the legacy latest fill's. */
-export const COUNTS_PROJECTION = { formFillLite: 1, "formFill.model": 1, "formFill.counts": 1, "formFill.extras.captured": 1 } as const;
+export const COUNTS_PROJECTION = { formFillLite: 1, "formFill.model": 1, "formFill.counts": 1, "formFill.extras.captured": 1, "formFill.usage": 1 } as const;
 /** Results with at least one fill (per-model or legacy). */
 export const HAS_FILL = { $or: [{ "formFill.counts": { $exists: true } }, { formFillLite: { $exists: true } }] };
-type CountsOnly = { counts: FormFillResult["counts"]; extras?: { captured: boolean }[] };
+type CountsOnly = { counts: FormFillResult["counts"]; extras?: { captured: boolean }[]; usage?: Usage };
 export type Lite = CountsOnly & { model: string };
 /** One result's light counts per fill model; results filled before per-model storage only have formFill. */
 export function litesOf(r: { formFill?: unknown; formFillLite?: unknown }): Lite[] {

@@ -83,12 +83,39 @@ async function openaiCompatible(m: ModelConfig, a: AudioInput): Promise<Transcri
   if (m.prompt) form.append("prompt", m.prompt);
   appendOptions(form, opts(m));
   const key = apiKey(m, false);
-  const raw = await call(`${base}/audio/transcriptions`, {
-    method: "POST",
-    headers: key ? { Authorization: `Bearer ${key}` } : {},
-    body: form,
-  });
-  return { text: typeof raw === "string" ? raw : raw.text ?? "", raw };
+  const headers: Record<string, string> = key ? { Authorization: `Bearer ${key}` } : {};
+  let raw = await call(`${base}/audio/transcriptions`, { method: "POST", headers, body: form });
+  // Some servers (e.g. Omi, for longer audio) answer with an async job instead of the transcript: poll it.
+  if (raw && typeof raw === "object" && raw.object === "transcription.job" && raw.poll_url) raw = await pollJob(raw, headers);
+  if (typeof raw === "string") return { text: raw, raw };
+  if (typeof raw?.text !== "string") {
+    // Don't silently score an empty transcript as 100% WER: show what came back instead.
+    throw new Error(`No "text" in the transcription response: ${JSON.stringify(raw).slice(0, 400)}`);
+  }
+  return { text: raw.text, raw };
+}
+
+/** Poll an async transcription job (object "transcription.job") until it finishes; returns the result JSON. */
+async function pollJob(job: { id?: string; poll_url: string }, headers: Record<string, string>) {
+  const deadline = Date.now() + TIMEOUT_MS;
+  let delay = 1000;
+  while (Date.now() < deadline) {
+    await new Promise((res) => setTimeout(res, delay));
+    delay = Math.min(delay * 1.5, 5000);
+    const j = await call(job.poll_url, { headers });
+    const status = String(j?.status ?? "");
+    if (status === "succeeded" || status === "completed") {
+      if (typeof j.text === "string") return j;
+      const url = j.result?.download_url;
+      if (!url) throw new Error(`Transcription job ${job.id ?? ""} finished without a result: ${JSON.stringify(j).slice(0, 400)}`);
+      const out = await call(url, { headers });
+      return out && typeof out === "object" ? { ...out, job_id: j.id } : out;
+    }
+    if (["failed", "error", "cancelled", "canceled", "expired"].includes(status)) {
+      throw new Error(`Transcription job ${job.id ?? ""} ${status}: ${JSON.stringify(j.error ?? j).slice(0, 400)}`);
+    }
+  }
+  throw new Error(`Transcription job ${job.id ?? ""} timed out`);
 }
 
 /** Azure OpenAI: baseUrl = https://<resource>.openai.azure.com, modelId = deployment name. */
