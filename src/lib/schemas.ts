@@ -122,6 +122,7 @@ const RunSchema = new Schema(
     summary: { type: [ModelSummarySchema], default: [] },
     startedAt: Date,
     finishedAt: Date,
+    heartbeatAt: Date, // written every few seconds while a server works on this run (src/lib/liveness.ts)
   },
   { timestamps: true }
 );

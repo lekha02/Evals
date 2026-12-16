@@ -1,6 +1,7 @@
 import { isValidObjectId } from "mongoose";
 import { connection } from "next/server";
 import { connectDB } from "./db";
+import { reapStaleRuns } from "./liveness";
 
 /** Wrap a route handler: opt out of prerendering, connect to Mongo, turn throws into JSON errors. */
 export function handler<A extends unknown[]>(fn: (...args: A) => Promise<Response>) {
@@ -9,6 +10,8 @@ export function handler<A extends unknown[]>(fn: (...args: A) => Promise<Respons
     await connection();
     try {
       await connectDB();
+      // Runs whose server died show as failed, not running (throttled; never fails the request).
+      await reapStaleRuns().catch((e) => console.error("[liveness] reap", e));
       return await fn(...args);
     } catch (e) {
       if (e instanceof HttpError) return Response.json({ error: e.message }, { status: e.status });

@@ -22,8 +22,9 @@ const rate = (num: number, den: number) => (den > 0 ? num / den : null);
 
 /**
  * Dashboard across every run:
- *   languages    transcriptions per language (en / hi / te …). A sample's language is its scenario's
- *                (a dataset can mix languages), else its dataset's.
+ *   languages    samples tested in runs + transcriptions per language (en / hi / te …). A sample's language is
+ *                its scenario's (a dataset can mix languages), else its dataset's. Samples only in datasets
+ *                (never run) are not counted.
  *   leaderboard  per language (+ "all"): corpus WER / CER / CTER per ASR model over all its results
  *   formFill     per form template × language (+ "all"): form-fill metrics per fill model × ASR model
  *   cost         per language (+ "all"): estimated USD per audio minute, ElevenLabs STT + each fill model, from the
@@ -38,7 +39,7 @@ const rate = (num: number, den: number) => (den > 0 ? num / den : null);
 const TTL_MS = 30_000;
 // Bump when the shape of the stats changes. Servers still on older code (another deployment, a teammate's
 // local server) share the same Mongo, and would otherwise overwrite the snapshot with their old shape.
-const STATS_VERSION = 3; // 2: form fill per fill model; 3: cost per audio minute
+const STATS_VERSION = 4; // 2: form fill per fill model; 3: cost per audio minute; 4: sample counts = samples tested in runs
 const SNAPSHOT_ID = `dashboard-v${STATS_VERSION}`;
 type Stats = Awaited<ReturnType<typeof computeStats>>;
 const g = globalThis as unknown as { __statsMem?: { v?: number; at: number; data: Stats }; __statsRefresh?: { v: number; promise: Promise<Stats> } };
@@ -135,17 +136,15 @@ async function computeStats() {
   const sampleLang = new Map<string, string>();
   const sampleForm = new Map<string, string>();
   const sampleSec = new Map(allSamples.map((s) => [String(s._id), s.durationSec ?? 0]));
-  const samplesByLang = new Map<string, { samples: number; sec: number }>(); // distinct audio clips in the datasets
   for (const s of allSamples) {
     const sc = s.scenarioId ? scLang.get(String(s.scenarioId)) : undefined;
     const lang = sc?.lang || dsLang.get(String(s.datasetId)) || "en";
     sampleLang.set(String(s._id), lang);
-    const c = samplesByLang.get(lang) ?? { samples: 0, sec: 0 };
-    c.samples++;
-    c.sec += s.durationSec ?? 0;
-    samplesByLang.set(lang, c);
     if (sc) sampleForm.set(String(s._id), sc.form);
   }
+  // Distinct samples tested in (existing) runs, per language: a sample run by several models or runs counts once.
+  const testedByLang = new Map<string, Set<string>>();
+  const testedAll = new Set<string>();
   const runsByLang = new Map<string, Set<string>>(); // a run counts once under every language it contains
 
   // ── transcription counts + error rates, summed in Mongo per (run, model, sample) ──
@@ -165,6 +164,8 @@ async function computeStats() {
     if (!runIds.has(run)) continue; // results of a deleted run
     const lang = sampleLang.get(String(g._id.sample)) ?? "en";
     runsByLang.set(lang, (runsByLang.get(lang) ?? new Set()).add(run));
+    testedByLang.set(lang, (testedByLang.get(lang) ?? new Set()).add(String(g._id.sample)));
+    testedAll.add(String(g._id.sample));
     const model = String(g._id.model);
     const tot = byLang.get(lang) ?? zero();
     add(tot, g);
@@ -173,10 +174,11 @@ async function computeStats() {
     put("all", model, g);
   }
 
-  const languages = [...new Set([...samplesByLang.keys(), ...byLang.keys()])].sort(langSort).map((code) => {
+  const secOf = (ids: Iterable<string>) => [...ids].reduce((a, id) => a + (sampleSec.get(id) ?? 0), 0);
+  const languages = [...byLang.keys()].sort(langSort).map((code) => {
     const s = byLang.get(code) ?? zero();
-    const smp = samplesByLang.get(code) ?? { samples: 0, sec: 0 };
-    return { code, label: langLabel(code), samples: smp.samples, sampleSec: smp.sec, transcriptions: s.transcriptions, failed: s.failed, audioSec: s.audioSec, runs: runsByLang.get(code)?.size ?? 0 };
+    const tested = testedByLang.get(code) ?? new Set<string>();
+    return { code, label: langLabel(code), samples: tested.size, sampleSec: secOf(tested), transcriptions: s.transcriptions, failed: s.failed, audioSec: s.audioSec, runs: runsByLang.get(code)?.size ?? 0 };
   });
 
   const leaderboard = Object.fromEntries(
@@ -286,8 +288,8 @@ async function computeStats() {
       running: runs.filter((r) => r.status === "running" || r.status === "queued" || r.formFillStatus === "running" || r.judgeStatus === "running").length,
       models: models.length,
       datasets: datasets.length,
-      samples: allSamples.length,
-      sampleSec: allSamples.reduce((a, s) => a + (s.durationSec ?? 0), 0),
+      samples: testedAll.size,
+      sampleSec: secOf(testedAll),
       transcriptions: total.transcriptions,
       failed: total.failed,
       audioSec: total.audioSec,

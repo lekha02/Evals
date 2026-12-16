@@ -7,6 +7,7 @@ import { formFillConfigError, formFillRun } from "./formfill";
 import { judgeConfigError, judgeRun } from "./judge";
 import { pool } from "./pool";
 import { scoreWithPython } from "./scorer";
+import { hold, release } from "./liveness";
 import { getObject } from "./storage";
 
 /** Runs executing in this server process (in-memory; lost on restart → use "Resume"). */
@@ -21,6 +22,7 @@ export function isRunActive(id: string) {
 export function startRun(runId: string) {
   if (active.has(runId)) return false;
   active.add(runId);
+  hold(runId);
   executeRun(runId)
     .catch(async (e) => {
       console.error(`[run ${runId}]`, e);
@@ -29,7 +31,10 @@ export function startRun(runId: string) {
         { status: "failed", error: String(e?.message || e), finishedAt: new Date() }
       ).catch(() => {});
     })
-    .finally(() => active.delete(runId));
+    .finally(() => {
+      active.delete(runId);
+      release(runId);
+    });
   return true;
 }
 
