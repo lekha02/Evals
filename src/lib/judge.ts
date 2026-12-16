@@ -21,7 +21,7 @@ import { pool } from "./pool";
 import { Result, Run } from "./schemas";
 import { align } from "./wer";
 import type { MissedTerm } from "./wer";
-import { hold, release } from "./liveness";
+import { hold } from "./liveness";
 
 export const SEVERITIES = ["not_an_error", "minor", "major", "critical"] as const;
 export type Severity = (typeof SEVERITIES)[number];
@@ -289,7 +289,7 @@ export async function judgeRun(runId: string, { force = false } = {}) {
   if (cfgErr) throw new Error(cfgErr);
   if (activeJudges.has(runId)) return;
   activeJudges.add(runId);
-  hold(runId);
+  hold();
   try {
     const filter: Record<string, unknown> = { runId: new Types.ObjectId(runId), error: "", refWords: { $gt: 0 } };
     if (!force) filter["judge.score"] = { $exists: false };
@@ -326,6 +326,5 @@ export async function judgeRun(runId: string, { force = false } = {}) {
     );
   } finally {
     activeJudges.delete(runId);
-    release(runId);
   }
 }

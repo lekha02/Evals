@@ -31,7 +31,7 @@ import { pool } from "./pool";
 import { loadSkill } from "./skills";
 import type { ExpectedField, ExtraInfo } from "./scenarios";
 import { Result, Run, Sample, Scenario } from "./schemas";
-import { hold, release } from "./liveness";
+import { hold } from "./liveness";
 
 export const FIELD_STATUSES = ["correct", "partial", "incorrect", "missed", "hallucinated", "correct_empty"] as const;
 export type FieldStatus = (typeof FIELD_STATUSES)[number];
@@ -434,7 +434,7 @@ export async function formFillRun(runId: string, { force = false, model = defaul
   if (cfgErr) throw new Error(cfgErr);
   if (activeFills.has(runId)) return;
   activeFills.add(runId);
-  hold(runId);
+  hold();
   try {
     const run = await Run.findById(runId, { datasetId: 1 }).lean();
     if (!run) throw new Error("Run not found");
@@ -503,7 +503,6 @@ export async function formFillRun(runId: string, { force = false, model = defaul
     );
   } finally {
     activeFills.delete(runId);
-    release(runId);
   }
 }
 
