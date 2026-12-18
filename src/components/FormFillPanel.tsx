@@ -40,7 +40,20 @@ const TONE: Record<Status, string> = {
   partial: "bg-yellow-50 text-yellow-900 dark:bg-yellow-950/40 dark:text-yellow-200",
   incorrect: "bg-red-50 text-red-900 dark:bg-red-950/40 dark:text-red-200",
   missed: "bg-orange-50 text-orange-900 dark:bg-orange-950/40 dark:text-orange-200",
-  hallucinated: "bg-fuchsia-50 text-fuchsia-900 dark:bg-fuchsia-950/40 dark:text-fuchsia-200",
+  hallucinated: "text-zinc-400 line-through", // ground truth empty, fill gave a value: not scored
+};
+const STATUS_LABEL: Record<Status, string> = {
+  correct: "correct",
+  correct_empty: "correct empty",
+  partial: "partial",
+  incorrect: "incorrect",
+  missed: "omission",
+  hallucinated: "not scored (empty ground truth)",
+};
+/** Accuracy over the scored fields only (hallucinated ones are left out; older stored accuracies included them). */
+const scoredAccuracy = (fields: { status: Status; score: number }[]) => {
+  const scored = fields.filter((f) => f.status !== "hallucinated");
+  return scored.length ? scored.reduce((a, f) => a + f.score, 0) / scored.length : null;
 };
 const show = (v: FieldValue) => (Array.isArray(v) ? v.join("; ") : v ?? "");
 
@@ -120,8 +133,7 @@ export function FormFillPanel({ runId, runActive, datasetId, requested }: { runI
                   <th className={`${thCls} text-right`} title="Mean field score over all fields (1 correct or correctly empty, 0.5 partial)">Accuracy ↑</th>
                   <th className={`${thCls} text-right`} title="Score of expected fields ÷ fields that should be filled">Recall ↑</th>
                   <th className={`${thCls} text-right`} title="correct / partial / incorrect">✓ / ½ / ✗</th>
-                  <th className={`${thCls} text-right`} title="Expected a value but the field stayed empty">Missed</th>
-                  <th className={`${thCls} text-right`} title="Filled a field the conversation never mentions">Hallucinated</th>
+                  <th className={`${thCls} text-right`} title="Expected a value but the field stayed empty">Omission</th>
                   <th className={`${thCls} text-right`} title="Ground-truth facts outside the form that the fill captured">Extras captured</th>
                 </tr>
               </thead>
@@ -139,7 +151,6 @@ export function FormFillPanel({ runId, runActive, datasetId, requested }: { runI
                     <td className={`${tdCls} text-right`}>{fmt.pct(s.recall)}</td>
                     <td className={`${tdCls} text-right`}>{s.correct} / {s.partial} / <span className={cx(s.incorrect > 0 && "text-red-600")}>{s.incorrect}</span></td>
                     <td className={`${tdCls} text-right`}>{s.missed}</td>
-                    <td className={cx(tdCls, "text-right", s.hallucinated > 0 && "text-fuchsia-600")}>{s.hallucinated}</td>
                     <td className={`${tdCls} text-right`}>{fmt.pct(s.extrasRecall)}</td>
                   </tr>
                 ))}
@@ -150,7 +161,7 @@ export function FormFillPanel({ runId, runActive, datasetId, requested }: { runI
           </div>
           {(data.baselineSamples ?? 0) > 0 && (
             <p className="mt-2 rounded-md border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-800 dark:border-sky-900 dark:bg-sky-950 dark:text-sky-300">
-              {data.baselineSamples} scenario(s) have no ground truth (audio-only transcripts). For those, each form fill is scored against the form fill of the reference transcript (by the grader model, {data.graderModel}): accuracy = agreement with that fill, missed = the reference fill had a value and the model&apos;s didn&apos;t, hallucinated = the model&apos;s fill had a value the reference fill didn&apos;t. Add ground truth on the scenario page to score it.
+              {data.baselineSamples} scenario(s) have no ground truth (audio-only transcripts). For those, each form fill is scored against the form fill of the reference transcript (by the grader model, {data.graderModel}): accuracy = agreement with that fill, omission = the reference fill had a value and the model&apos;s didn&apos;t; fields the model filled where the reference fill was empty are not scored. Add ground truth on the scenario page to score it.
             </p>
           )}
 
@@ -233,7 +244,7 @@ export function FormFillGrid({ sources, baseline, scenario }: { sources: FillSou
   return (
     <div>
       <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
-        {(Object.keys(TONE) as Status[]).map((s) => <span key={s} className={cx("rounded px-1.5 py-0.5", TONE[s])}>{s.replace("_", " ")}</span>)}
+        {(Object.keys(TONE) as Status[]).map((s) => <span key={s} className={cx("rounded px-1.5 py-0.5", TONE[s])}>{STATUS_LABEL[s]}</span>)}
         {scenario && <a className="ml-auto text-indigo-600 hover:underline" href={`/scenarios/${scenario._id}`}>open scenario: {scenario.name}</a>}
       </div>
       <div className="overflow-x-auto">
@@ -247,7 +258,7 @@ export function FormFillGrid({ sources, baseline, scenario }: { sources: FillSou
               {sources.map((s) => (
                 <th key={s.name} className={thCls}>
                   {s.name}
-                  {s.fill && <span className="ml-1 font-normal">{fmt.pct(s.fill.accuracy)}</span>}
+                  {s.fill && <span className="ml-1 font-normal">{fmt.pct(scoredAccuracy(s.fill.fields))}</span>}
                 </th>
               ))}
             </tr>
@@ -261,7 +272,7 @@ export function FormFillGrid({ sources, baseline, scenario }: { sources: FillSou
                   const f = s.fill?.fields.find((x) => x.key === any.key);
                   if (!f) return <td key={s.name} className={`${tdCls} text-zinc-400`}>{s.error ? "error" : "—"}</td>;
                   return (
-                    <td key={s.name} className={cx(tdCls, TONE[f.status])} title={[f.status, f.note, f.evidence && `“${f.evidence}”`].filter(Boolean).join("\n")}>
+                    <td key={s.name} className={cx(tdCls, TONE[f.status])} title={[STATUS_LABEL[f.status], f.note, f.evidence && `“${f.evidence}”`].filter(Boolean).join("\n")}>
                       {f.predicted == null ? <i>{f.status === "correct_empty" ? "empty ✓" : "empty"}</i> : show(f.predicted)}
                     </td>
                   );

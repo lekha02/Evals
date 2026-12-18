@@ -44,7 +44,7 @@ export const GET = handler(async (req: Request, ctx: RouteContext<"/api/runs/[id
   ]);
   const results = await Result.find(
     { runId: new Types.ObjectId(id), ...(q ? { sampleId: { $in: samples.map((s) => s._id) } } : {}) },
-    { sampleId: 1, modelId: 1, wer: 1, error: 1, termCount: 1, termErrors: 1, latencyMs: 1, "judge.score": 1, "judge.critical": 1, "judge.major": 1, "formFill.accuracy": 1 }
+    { sampleId: 1, modelId: 1, wer: 1, error: 1, termCount: 1, termErrors: 1, latencyMs: 1, "judge.score": 1, "judge.critical": 1, "judge.major": 1, "formFill.accuracy": 1, "formFill.counts": 1 }
   ).lean();
   const bySample = new Map<string, ResultBrief[]>();
   for (const r of results) {
@@ -60,7 +60,7 @@ export const GET = handler(async (req: Request, ctx: RouteContext<"/api/runs/[id
       judgeCritical: j?.critical ?? 0,
       judgeMajor: j?.major ?? 0,
       latencyMs: r.latencyMs ?? null,
-      formFillAccuracy: (r.formFill as { accuracy?: number } | undefined)?.accuracy ?? null,
+      formFillAccuracy: scoredAccuracy(r.formFill as FillCounts | undefined),
     });
     bySample.set(String(r.sampleId), list);
   }
@@ -80,3 +80,12 @@ export const GET = handler(async (req: Request, ctx: RouteContext<"/api/runs/[id
   }
   return Response.json({ total: rows.length, page, limit, rows: rows.slice(skip, skip + limit) });
 });
+
+type FillCounts = { accuracy?: number; counts?: Partial<Record<"total" | "hallucinated" | "correct" | "partial" | "correct_empty", number>> };
+/** Accuracy over scored fields only: hallucinated ones (empty ground truth, filled anyway) are left out, whenever the fill was stored. */
+function scoredAccuracy(ff: FillCounts | undefined): number | null {
+  const c = ff?.counts;
+  if (!c?.total) return ff?.accuracy ?? null;
+  const scored = c.total - (c.hallucinated ?? 0);
+  return scored > 0 ? ((c.correct ?? 0) + 0.5 * (c.partial ?? 0) + (c.correct_empty ?? 0)) / scored : null;
+}

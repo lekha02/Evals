@@ -1,7 +1,8 @@
 import mongoose from "mongoose";
 import { after } from "next/server";
 import { handler } from "@/lib/api";
-import { COUNTS_PROJECTION, HAS_FILL, litesOf, sortFillModels, summaryFromCounts, type Lite } from "@/lib/formfill";
+import { COUNTS_PROJECTION, HAS_FILL, litesOf, sortFillModels, summaryFromCounts, type FormFillResult, type Lite } from "@/lib/formfill";
+import { goldenLite, type GoldenLite } from "@/lib/goldenFill";
 import { elevenLabsSttPerMinute, llmCost, llmPrices } from "@/lib/pricing";
 import { AsrModel, Dataset, FormTemplate, Result, Run, Sample, Scenario } from "@/lib/schemas";
 
@@ -27,6 +28,8 @@ const rate = (num: number, den: number) => (den > 0 ? num / den : null);
  *                (never run) are not counted.
  *   leaderboard  per language (+ "all"): corpus WER / CER / CTER per ASR model over all its results
  *   formFill     per form template × language (+ "all"): form-fill metrics per fill model × ASR model
+ *   goldenFill   per form template × language (+ "all"): form-fill metrics per fill model, filled from the golden
+ *                (ground-truth) transcript instead of an ASR transcript (src/lib/goldenFill.ts)
  *   cost         per language (+ "all"): estimated USD per audio minute, ElevenLabs STT + each fill model, from the
  *                tokens the fills actually used (src/lib/pricing.ts for the prices)
  */
@@ -39,7 +42,7 @@ const rate = (num: number, den: number) => (den > 0 ? num / den : null);
 const TTL_MS = 30_000;
 // Bump when the shape of the stats changes. Servers still on older code (another deployment, a teammate's
 // local server) share the same Mongo, and would otherwise overwrite the snapshot with their old shape.
-const STATS_VERSION = 4; // 2: form fill per fill model; 3: cost per audio minute; 4: sample counts = samples tested in runs
+const STATS_VERSION = 5; // 2: form fill per fill model; 3: cost per audio minute; 4: sample counts = samples tested in runs; 5: golden fill
 const SNAPSHOT_ID = `dashboard-v${STATS_VERSION}`;
 type Stats = Awaited<ReturnType<typeof computeStats>>;
 const g = globalThis as unknown as { __statsMem?: { v?: number; at: number; data: Stats }; __statsRefresh?: { v: number; promise: Promise<Stats> } };
@@ -113,7 +116,9 @@ async function computeStats() {
     }));
   // Don't leave a rejection unhandled if an earlier await throws first.
   // (.exec() above: a Mongoose query runs again each time it is awaited; a promise runs once.)
-  for (const p of [groupsP, fillsP, samplesP]) p.catch(() => {});
+  // Golden-transcript fills: light counts per fill model on each scenario (independent of runs).
+  const goldenP = goldenFills();
+  for (const p of [groupsP, fillsP, samplesP, goldenP]) p.catch(() => {});
 
   const [models, datasets, runs, forms] = await Promise.all([
     AsrModel.find({}, { name: 1 }).lean(),
@@ -250,6 +255,40 @@ async function computeStats() {
   for (const grp of formFill) grp.fillModels = sortFillModels([...new Set(grp.rows.map((r) => r.fillModel))]);
   formFill.sort((a, b) => a.form.localeCompare(b.form));
 
+  // ── golden-transcript form fill per form template × language × fill model ──
+  const golden = await goldenP;
+  const goldenBuckets = new Map<string, { form: string; lang: string; fillModel: string; list: GoldenLite[] }>();
+  let goldenFillCount = 0;
+  for (const sc of golden) {
+    const lang = String(sc.params?.language || "").toLowerCase() || dsLang.get(String(sc.datasetId)) || "en";
+    const form = formName.get(String(sc.formTemplateId)) ?? "(deleted form)";
+    for (const lite of sc.lites) {
+      goldenFillCount++;
+      for (const l of [lang, "all"]) {
+        const key = `${form}\u0000${l}\u0000${lite.model}`;
+        const b = goldenBuckets.get(key) ?? { form, lang: l, fillModel: lite.model, list: [] };
+        b.list.push(lite);
+        goldenBuckets.set(key, b);
+      }
+    }
+  }
+  type GoldenRow = ReturnType<typeof summaryFromCounts> & { fillModel: string; baseline: number };
+  const goldenFill: { form: string; lang: string; rows: GoldenRow[] }[] = [];
+  for (const b of goldenBuckets.values()) {
+    let grp = goldenFill.find((x) => x.form === b.form && x.lang === b.lang);
+    if (!grp) goldenFill.push((grp = { form: b.form, lang: b.lang, rows: [] }));
+    grp.rows.push({
+      ...summaryFromCounts(b.fillModel, b.fillModel, b.list),
+      fillModel: b.fillModel,
+      baseline: b.list.filter((l) => l.groundTruth === "reference_fill").length, // graded vs the reference fill (no ground truth)
+    });
+  }
+  for (const grp of goldenFill) {
+    const order = sortFillModels(grp.rows.map((r) => r.fillModel));
+    grp.rows.sort((a, b) => order.indexOf(a.fillModel) - order.indexOf(b.fillModel));
+  }
+  goldenFill.sort((a, b) => a.form.localeCompare(b.form));
+
   const prices = llmPrices();
   const sttPerMin = elevenLabsSttPerMinute();
   const cost = Object.fromEntries(
@@ -294,11 +333,46 @@ async function computeStats() {
       failed: total.failed,
       audioSec: total.audioSec,
       formFills,
+      goldenFills: goldenFillCount,
     },
     languages,
     leaderboard,
     formFill,
+    goldenFill,
     cost,
     sttPerMin,
   };
+}
+
+/**
+ * Every scenario's golden fills as light counts (goldenFillLite). A fill stored before goldenFillLite existed only
+ * has the full goldenFillBy entry: those (only those) are read in full and reduced here.
+ */
+async function goldenFills() {
+  type Sc = { _id: unknown; datasetId: unknown; formTemplateId: unknown; params?: { language?: string }; goldenFillLite?: Record<string, GoldenLite>; byKeys: string[] };
+  const list = await Scenario.aggregate<Sc>([
+    { $match: { goldenFillBy: { $exists: true } } },
+    {
+      $project: {
+        datasetId: 1,
+        formTemplateId: 1,
+        "params.language": 1,
+        goldenFillLite: 1,
+        byKeys: { $map: { input: { $objectToArray: { $ifNull: ["$goldenFillBy", {}] } }, in: "$$this.k" } },
+      },
+    },
+  ]);
+  const missing = list.flatMap((sc) => sc.byKeys.filter((k) => !sc.goldenFillLite?.[k]).map((k) => ({ sc, k })));
+  if (missing.length) {
+    const full = await Scenario.find(
+      { _id: { $in: [...new Set(missing.map((m) => m.sc._id))] } },
+      Object.fromEntries([...new Set(missing.map((m) => m.k))].map((k) => [`goldenFillBy.${k}`, 1]))
+    ).lean();
+    const byId = new Map(full.map((f) => [String(f._id), (f as { goldenFillBy?: Record<string, FormFillResult> }).goldenFillBy ?? {}]));
+    for (const { sc, k } of missing) {
+      const ff = byId.get(String(sc._id))?.[k];
+      if (ff?.counts) (sc.goldenFillLite ??= {})[k] = goldenLite(ff);
+    }
+  }
+  return list.map((sc) => ({ ...sc, lites: Object.values(sc.goldenFillLite ?? {}).filter((l) => l?.model && l.counts) }));
 }

@@ -7,6 +7,7 @@ import { Button, Card, ErrorNote, PageHeader, cx, fmt, tdCls, thCls, useApi } fr
 type LangStat = { code: string; label: string; samples: number; sampleSec: number; transcriptions: number; failed: number; audioSec: number; runs: number };
 type Board = { modelId: string; name: string; transcriptions: number; audioSec: number; wer: number | null; cer: number | null; cter: number | null; termCount: number };
 type FillRow = { fillModel: string; name: string; modelId: string; transcripts: number; fields: number; accuracy: number | null; recall: number | null; correct: number; partial: number; incorrect: number; missed: number; hallucinated: number; correctEmpty: number };
+type GoldenRow = FillRow & { baseline: number };
 type CostRow = {
   fillModel: string;
   fills: number;
@@ -23,10 +24,11 @@ type CostRow = {
   llmPerFill: number | null;
 };
 type Stats = {
-  totals: { runs: number; running: number; models: number; datasets: number; samples: number; sampleSec: number; transcriptions: number; failed: number; audioSec: number; formFills: number };
+  totals: { runs: number; running: number; models: number; datasets: number; samples: number; sampleSec: number; transcriptions: number; failed: number; audioSec: number; formFills: number; goldenFills?: number };
   languages: LangStat[];
   leaderboard: Record<string, Board[]>;
   formFill: { form: string; lang: string; fillModels?: string[]; rows: FillRow[] }[];
+  goldenFill?: { form: string; lang: string; rows: GoldenRow[] }[];
   cost?: Record<string, CostRow[]>;
   sttPerMin?: number;
 };
@@ -46,6 +48,7 @@ export default function Dashboard() {
   const langs = data?.languages ?? [];
   const board = data?.leaderboard[lang] ?? [];
   const fills = (data?.formFill ?? []).filter((f) => f.lang === lang);
+  const golden = (data?.goldenFill ?? []).filter((f) => f.lang === lang);
   const langName = lang === "all" ? "all languages" : langs.find((l) => l.code === lang)?.label ?? lang;
 
   return (
@@ -72,7 +75,7 @@ export default function Dashboard() {
 
       {/* ── transcriptions per language ── */}
       <div className="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <Tile label="All samples" value={t?.samples} sub={t && `${fmt.dur(t.sampleSec)} audio · ${n(t.transcriptions)} transcriptions · ${n(t.formFills)} form fills${t.failed ? ` · ${t.failed} failed` : ""}`} active={lang === "all"} onClick={() => setLang("all")} />
+        <Tile label="All samples" value={t?.samples} sub={t && `${fmt.dur(t.sampleSec)} audio · ${n(t.transcriptions)} transcriptions · ${n(t.formFills)} form fills${t.goldenFills ? ` · ${n(t.goldenFills)} golden fills` : ""}${t.failed ? ` · ${t.failed} failed` : ""}`} active={lang === "all"} onClick={() => setLang("all")} />
         {langs.map((l) => (
           <Tile
             key={l.code}
@@ -128,6 +131,28 @@ export default function Dashboard() {
         </div>
       )}
 
+      {/* ── golden-transcript form fill per form: the fill model alone, no ASR errors ── */}
+      {data && (
+        <>
+          <h2 className="mb-3 mt-8 text-sm font-semibold text-zinc-700 dark:text-zinc-300">
+            Golden-transcript form fill
+            <span className="ml-2 font-normal text-zinc-500">forms filled from the ground-truth transcript, not an ASR transcript</span>
+          </h2>
+          {!golden.length ? (
+            <Card title="Golden-transcript form fill">
+              <p className="text-sm text-zinc-500">
+                No golden fills for {langName} yet. Run one on the <Link className="text-indigo-600 hover:underline dark:text-indigo-400" href="/golden-fill">Golden Fill</Link> page.
+              </p>
+            </Card>
+          ) : (
+            <div className="space-y-4">
+              {golden.map((f) => (
+                <GoldenFillCard key={f.form} form={f.form} rows={f.rows} asr={fills.find((x) => x.form === f.form)?.rows ?? []} langName={langName} />
+              ))}
+            </div>
+          )}
+        </>
+      )}
     </>
   );
 }
@@ -210,10 +235,9 @@ function FormFillCard({ form, fillModels, rows, langName }: { form: string; fill
               <th className={thCls}>ASR model</th>
               <th className={`${thCls} text-right`} title="Transcripts whose form was filled and graded">Transcripts</th>
               <th className={`${thCls} text-right`} title="Mean field score over all fields (1 correct or correctly empty, 0.5 partial)">Accuracy ↑</th>
-              <th className={`${thCls} text-right`} title="Form fields graded across all transcripts (fields per form × transcripts). ✓ + ½ + ✗ + missed + hallucinated + correctly left empty add up to this.">Total fields</th>
+              <th className={`${thCls} text-right`} title="Form fields graded across all transcripts (fields per form × transcripts), not counting fields with an empty ground truth that the fill gave a value (not scored). ✓ + ½ + ✗ + omission + correctly left empty add up to this.">Total fields</th>
               <th className={`${thCls} text-right`} title="correct / partial / incorrect">✓ / ½ / ✗</th>
-              <th className={`${thCls} text-right`} title="Expected a value but the field stayed empty">Missed</th>
-              <th className={`${thCls} text-right`} title="Filled a field the conversation never mentions">Hallucinated</th>
+              <th className={`${thCls} text-right`} title="Expected a value but the field stayed empty">Omission</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-zinc-100 tabular-nums dark:divide-zinc-800">
@@ -232,7 +256,7 @@ function FormFillCard({ form, fillModels, rows, langName }: { form: string; fill
                     >
                       {fmt.pct(g.overall)} overall
                     </td>
-                    <td colSpan={4} />
+                    <td colSpan={3} />
                   </tr>
                 )}
             {g.rows.map((r, i) => (
@@ -243,7 +267,7 @@ function FormFillCard({ form, fillModels, rows, langName }: { form: string; fill
                 <td className={cx(tdCls, "text-right font-semibold", i === 0 && "text-emerald-600 dark:text-emerald-400")}>{fmt.pct(r.accuracy)}</td>
                 <td
                   className={`${tdCls} text-right`}
-                  title={`${n(r.transcripts)} transcripts × ${r.transcripts ? n(Math.round(r.fields / r.transcripts)) : 0} fields\n= ${n(r.correct)} ✓ + ${n(r.partial)} ½ + ${n(r.incorrect)} ✗ + ${n(r.missed)} missed + ${n(r.hallucinated)} hallucinated + ${n(r.correctEmpty)} correctly empty`}
+                  title={`${n(r.transcripts)} transcripts × ${r.transcripts ? n(Math.round(r.fields / r.transcripts)) : 0} fields\n= ${n(r.correct)} ✓ + ${n(r.partial)} ½ + ${n(r.incorrect)} ✗ + ${n(r.missed)} omission + ${n(r.correctEmpty)} correctly empty${r.hallucinated ? `\n(${n(r.hallucinated)} filled with an empty ground truth: not scored)` : ""}`}
                 >
                   {n(r.fields)}
                 </td>
@@ -251,7 +275,6 @@ function FormFillCard({ form, fillModels, rows, langName }: { form: string; fill
                   {n(r.correct)} / {n(r.partial)} / <span className={cx(r.incorrect > 0 && "text-red-600")}>{n(r.incorrect)}</span>
                 </td>
                 <td className={`${tdCls} text-right`}>{n(r.missed)}</td>
-                <td className={cx(tdCls, "text-right", r.hallucinated > 0 && "text-fuchsia-600")}>{n(r.hallucinated)}</td>
               </tr>
             ))}
               </Fragment>
@@ -259,6 +282,76 @@ function FormFillCard({ form, fillModels, rows, langName }: { form: string; fill
           </tbody>
         </table>
       </div>
+    </Card>
+  );
+}
+
+/**
+ * Golden fills of one form: one row per fill model. Next to it, the same fill model's accuracy on ASR transcripts
+ * (best ASR model, and all ASR models together) and the gap: how much the ASR errors cost the form fill.
+ */
+function GoldenFillCard({ form, rows, asr, langName }: { form: string; rows: GoldenRow[]; asr: FillRow[]; langName: string }) {
+  const ranked = [...rows].sort((a, b) => (b.accuracy ?? -1) - (a.accuracy ?? -1));
+  const baseline = rows.reduce((a, r) => a + r.baseline, 0);
+  return (
+    <Card title={`Golden fill: ${form}`} actions={<span className="text-xs text-zinc-500">{rows.length} fill model{rows.length === 1 ? "" : "s"} · {langName}</span>}>
+      <div className="-mx-4 overflow-x-auto px-4">
+        <table className="w-full whitespace-nowrap text-sm">
+          <thead>
+            <tr>
+              <th className={thCls}>#</th>
+              <th className={thCls}>Fill model</th>
+              <th className={`${thCls} text-right`} title="Scenarios whose form was filled from the golden transcript and graded">Scenarios</th>
+              <th className={`${thCls} text-right`} title="Mean field score over scored fields, filled from the golden transcript (1 correct or correctly empty, 0.5 partial)">Golden accuracy ↑</th>
+              <th className={`${thCls} text-right`} title="The same fill model on ASR transcripts: the best ASR model's accuracy (from runs; the scenarios may not be exactly the same set)">Best ASR fill</th>
+              <th className={`${thCls} text-right`} title="The same fill model on ASR transcripts, every ASR model together">All ASR fills</th>
+              <th className={`${thCls} text-right`} title="Golden accuracy − all-ASR accuracy: what the transcription errors cost the form fill">ASR gap</th>
+              <th className={`${thCls} text-right`} title="Form fields graded across all scenarios, not counting fields with an empty ground truth that the fill gave a value (not scored)">Total fields</th>
+              <th className={`${thCls} text-right`} title="correct / partial / incorrect">✓ / ½ / ✗</th>
+              <th className={`${thCls} text-right`} title="Expected a value but the field stayed empty">Omission</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-zinc-100 tabular-nums dark:divide-zinc-800">
+            {ranked.map((r, i) => {
+              const mine = asr.filter((a) => a.fillModel === r.fillModel);
+              const best = mine.reduce<FillRow | null>((b, a) => (a.accuracy != null && (b?.accuracy == null || a.accuracy > b.accuracy) ? a : b), null);
+              const all = overall(mine);
+              const gap = r.accuracy != null && all != null ? r.accuracy - all : null;
+              return (
+                <tr key={r.fillModel}>
+                  <td className={`${tdCls} text-zinc-400`}>{i + 1}</td>
+                  <td className={cx(tdCls, "font-mono font-medium")}>{r.fillModel}</td>
+                  <td className={`${tdCls} text-right`}>{n(r.transcripts)}</td>
+                  <td className={cx(tdCls, "text-right font-semibold", i === 0 && "text-emerald-600 dark:text-emerald-400")}>{fmt.pct(r.accuracy)}</td>
+                  <td className={`${tdCls} text-right`} title={best ? best.name : undefined}>
+                    {best ? <>{fmt.pct(best.accuracy)} <span className="text-xs text-zinc-400">{best.name}</span></> : <span className="text-zinc-400">—</span>}
+                  </td>
+                  <td className={`${tdCls} text-right`}>{all != null ? fmt.pct(all) : <span className="text-zinc-400">—</span>}</td>
+                  <td className={cx(tdCls, "text-right", gap != null && gap > 0 && "text-red-600")}>
+                    {gap == null ? <span className="text-zinc-400">—</span> : `${gap > 0 ? "−" : "+"}${(Math.abs(gap) * 100).toFixed(2)} pts`}
+                  </td>
+                  <td
+                    className={`${tdCls} text-right`}
+                    title={`${n(r.correct)} ✓ + ${n(r.partial)} ½ + ${n(r.incorrect)} ✗ + ${n(r.missed)} omission + ${n(r.correctEmpty)} correctly empty${r.hallucinated ? `\n(${n(r.hallucinated)} filled with an empty ground truth: not scored)` : ""}`}
+                  >
+                    {n(r.fields)}
+                  </td>
+                  <td className={`${tdCls} text-right`}>
+                    {n(r.correct)} / {n(r.partial)} / <span className={cx(r.incorrect > 0 && "text-red-600")}>{n(r.incorrect)}</span>
+                  </td>
+                  <td className={`${tdCls} text-right`}>{n(r.missed)}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      {baseline > 0 && (
+        <p className="mt-3 text-xs text-sky-700 dark:text-sky-400">
+          {n(baseline)} golden fill(s) are of scenarios without ground truth: graded against the grader model&apos;s fill of the same transcript, so they only show agreement with it.
+        </p>
+      )}
+      <p className="mt-3 text-xs text-zinc-400">ASR gap: how many accuracy points the form fill loses on ASR transcripts compared with the golden transcript.</p>
     </Card>
   );
 }

@@ -9,7 +9,9 @@
  *                 correct / partial / incorrect   both have a value (exact match after normalization,
  *                                                 otherwise an LLM grader decides)
  *                 missed                          expected a value, got none
- *                 hallucinated                    expected nothing, got a value
+ *                 hallucinated                    expected nothing, got a value: kept for reference but NOT scored
+ *                                                 (an empty ground truth isn't trusted to mean "never said"), so
+ *                                                 these fields are left out of every total and metric
  *                 correct_empty                   expected nothing, got nothing
  *               and checks which ground-truth extras the fill captured.
  *   Scenarios without ground truth (audio-only transcripts) have nothing to grade against: for those only,
@@ -338,12 +340,17 @@ export async function gradeForm(
 
 const GRADING = "(grading…)";
 
+/** Hallucinated fields (ground truth empty, fill gave a value) are not scored: left out of every total and metric. */
+export const isScored = (f: { status: FieldStatus }) => f.status !== "hallucinated";
+
 function summarize(model: string, fields: FieldOutcome[], otherInfo: ExtraInfo[], extras: FormFillResult["extras"]): FormFillResult {
   const counts = Object.fromEntries(FIELD_STATUSES.map((s) => [s, fields.filter((f) => f.status === s).length])) as Record<FieldStatus, number>;
+  const scored = fields.filter(isScored);
   const expectedFilled = fields.filter((f) => !isEmpty(f.expected));
   const predictedFilled = fields.filter((f) => !isEmpty(f.predicted));
   const sum = (a: FieldOutcome[]) => a.reduce((s, f) => s + f.score, 0);
-  const precision = predictedFilled.length ? sum(predictedFilled.filter((f) => !isEmpty(f.expected))) / predictedFilled.length : null;
+  const scoredFilled = predictedFilled.filter(isScored);
+  const precision = scoredFilled.length ? sum(scoredFilled) / scoredFilled.length : null;
   const recall = expectedFilled.length ? sum(expectedFilled) / expectedFilled.length : null;
   const f1 = precision != null && recall != null && precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : null;
   return {
@@ -366,7 +373,7 @@ function summarize(model: string, fields: FieldOutcome[], otherInfo: ExtraInfo[]
     precision,
     recall,
     f1,
-    accuracy: fields.length ? sum(fields) / fields.length : 0,
+    accuracy: scored.length ? sum(scored) / scored.length : 0,
     extrasRecall: extras.length ? extras.filter((x) => x.captured).length / extras.length : null,
   };
 }
@@ -530,14 +537,15 @@ export type FormFillSummary = {
 
 /** Micro-averaged form-fill metrics over a list of results. */
 export function aggregate(name: string, modelId: string, list: FormFillResult[]): FormFillSummary {
-  const all = list.flatMap((r) => r.fields);
+  const fields = list.flatMap((r) => r.fields);
+  const all = fields.filter(isScored);
   const sum = (a: FieldOutcome[]) => a.reduce((s, f) => s + f.score, 0);
   const exp = all.filter((f) => !isEmpty(f.expected));
   const pred = all.filter((f) => !isEmpty(f.predicted));
-  const precision = pred.length ? sum(pred.filter((f) => !isEmpty(f.expected))) / pred.length : null;
+  const precision = pred.length ? sum(pred) / pred.length : null;
   const recall = exp.length ? sum(exp) / exp.length : null;
   const extras = list.flatMap((r) => r.extras ?? []);
-  const n = (s: FieldStatus) => all.filter((f) => f.status === s).length;
+  const n = (s: FieldStatus) => fields.filter((f) => f.status === s).length;
   return {
     name,
     modelId,
@@ -586,7 +594,8 @@ export function sortFillModels(names: string[]) {
 export function summaryFromCounts(name: string, modelId: string, list: CountsOnly[]): FormFillSummary {
   const n = (k: keyof FormFillResult["counts"]) => list.reduce((s, r) => s + (r.counts?.[k] ?? 0), 0);
   const [correct, partial, incorrect, missed, hallucinated, correctEmpty] = [n("correct"), n("partial"), n("incorrect"), n("missed"), n("hallucinated"), n("correct_empty")];
-  const total = n("total"), expected = n("expectedFilled"), filled = n("predictedFilled");
+  // Hallucinated fields are not scored (see isScored): take them out of the field totals.
+  const total = n("total") - hallucinated, expected = n("expectedFilled"), filled = n("predictedFilled") - hallucinated;
   const valueScore = correct + 0.5 * partial; // score of the fields that had an expected value
   const precision = filled ? valueScore / filled : null;
   const recall = expected ? valueScore / expected : null;

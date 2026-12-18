@@ -15,6 +15,7 @@ const NAV = [
   { href: "/clinical-terms", label: "Clinical Terms" },
   { href: "/forms", label: "Forms" },
   { href: "/scenarios", label: "Scenarios" },
+  { href: "/golden-fill", label: "Golden Fill" },
 ];
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {

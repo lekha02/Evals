@@ -201,6 +201,10 @@ const ScenarioSchema = new Schema(
     generationModel: { type: String, default: "" },
     ttsModel: { type: String, default: "" },
     refFill: { type: Schema.Types.Mixed, default: undefined }, // FormFillResult on the reference transcript: expected values for scenarios without ground truth
+    // Golden-transcript fill (src/lib/goldenFill.ts), per fill model (keys: modelKey(model)): the form filled from `reference`, graded.
+    goldenFillBy: { type: Schema.Types.Mixed, default: undefined },
+    goldenFillLite: { type: Schema.Types.Mixed, default: undefined }, // light counts per fill model, for the dashboard
+    goldenFillErrorBy: { type: Schema.Types.Mixed, default: undefined },
   },
   { timestamps: true }
 );
